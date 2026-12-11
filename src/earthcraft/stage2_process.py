@@ -1,0 +1,506 @@
+"""Stage 2: Geospatial processing, multi-sensor fusion, classification, and visualization.
+
+Reads raw datasets from data/raw/ and produces:
+  - data/processed/queens_campus_grid.npz  (aligned 2D arrays ready for Stage 3)
+  - data/processed/queens_summary.json     (dataset & class distribution metadata)
+  - outputs/figures/queens_stage2_dashboard.png  (6-panel GIS + remote sensing dashboard)
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import geopandas as gpd
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
+import numpy as np
+import rasterio
+from rasterio.enums import Resampling
+from rasterio.features import rasterize
+from rasterio.transform import Affine, from_bounds
+from rasterio.warp import reproject
+
+from .config import (
+    CLASS_BARE,
+    CLASS_BUILDING,
+    CLASS_COLORS_HEX,
+    CLASS_GRASS,
+    CLASS_NAMES,
+    CLASS_ROAD,
+    CLASS_SPORTS_FIELD,
+    CLASS_TREES,
+    CLASS_WALKWAY,
+    CLASS_WATER,
+    DATA_PROCESSED_DIR,
+    DATA_RAW_DIR,
+    DEFAULT_CONFIG,
+    FIGURES_DIR,
+    RegionConfig,
+)
+
+
+def _reproject_to_grid(
+    src_path: Path,
+    dst_crs: str,
+    dst_transform: Affine,
+    dst_shape: tuple[int, int],
+    resampling: Resampling = Resampling.bilinear,
+) -> np.ndarray:
+    """Reproject all bands of a GeoTIFF onto the master grid as float32 with NaN for nodata."""
+    with rasterio.open(src_path) as src:
+        out = np.full((src.count, dst_shape[0], dst_shape[1]), np.nan, dtype=np.float32)
+        for band_idx in range(1, src.count + 1):
+            src_arr = src.read(band_idx).astype(np.float32)
+            if src.nodata is not None:
+                src_arr[src_arr == src.nodata] = np.nan
+            reproject(
+                source=src_arr,
+                destination=out[band_idx - 1],
+                src_transform=src.transform,
+                src_crs=src.crs,
+                src_nodata=np.nan,
+                dst_transform=dst_transform,
+                dst_crs=dst_crs,
+                dst_nodata=np.nan,
+                resampling=resampling,
+            )
+    return out
+
+
+def _fill_nans(arr: np.ndarray, fallback: float = 0.0) -> np.ndarray:
+    """Fill isolated NaN pixels using neighbor averaging, falling back to median."""
+    out = arr.copy()
+    mask = np.isnan(out)
+    if not mask.any():
+        return out
+    med = float(np.nanmedian(out)) if not np.all(mask) else fallback
+    # Quick iterative 4-neighbor fill for small gaps
+    for _ in range(5):
+        mask = np.isnan(out)
+        if not mask.any():
+            break
+        padded = np.pad(out, 1, mode="edge")
+        neighbors = np.stack(
+            [padded[:-2, 1:-1], padded[2:, 1:-1], padded[1:-1, :-2], padded[1:-1, 2:]],
+            axis=0,
+        )
+        with np.errstate(all="ignore"):
+            mean_nb = np.nanmean(neighbors, axis=0)
+        fillable = mask & ~np.isnan(mean_nb)
+        out[fillable] = mean_nb[fillable]
+    out[np.isnan(out)] = med
+    return out
+
+
+def _smooth_inside_mask(values: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Apply a lightweight 3x3 average inside a boolean mask to reduce 1px LiDAR noise."""
+    out = values.copy()
+    padded_v = np.pad(values, 1, mode="edge")
+    padded_m = np.pad(mask.astype(np.float32), 1, mode="constant", constant_values=0.0)
+    acc_v = np.zeros_like(values, dtype=np.float32)
+    acc_w = np.zeros_like(values, dtype=np.float32)
+    for dy in range(3):
+        for dx in range(3):
+            sl_y = slice(dy, dy + values.shape[0])
+            sl_x = slice(dx, dx + values.shape[1])
+            acc_v += padded_v[sl_y, sl_x] * padded_m[sl_y, sl_x]
+            acc_w += padded_m[sl_y, sl_x]
+    valid = mask & (acc_w > 0)
+    out[valid] = acc_v[valid] / acc_w[valid]
+    return out
+
+
+def _load_osm_layer(filename: str, utm_crs: str) -> gpd.GeoDataFrame:
+    path = DATA_RAW_DIR / filename
+    if not path.exists():
+        return gpd.GeoDataFrame({"geometry": []}, crs=utm_crs)
+    gdf = gpd.read_file(path)
+    if gdf.empty:
+        return gpd.GeoDataFrame({"geometry": []}, crs=utm_crs)
+    return gdf.to_crs(utm_crs)
+
+
+def _parse_building_height_fallback(row: Any) -> float:
+    """Estimate building height from OSM tags when LiDAR nDSM is missing/low."""
+    raw_h = str(row.get("height", "") or "").strip().lower().replace("m", "").strip()
+    try:
+        h = float(raw_h)
+        if 2.5 <= h <= 80.0:
+            return h
+    except ValueError:
+        pass
+    raw_lvl = str(row.get("levels", "") or "").strip()
+    try:
+        lvls = float(raw_lvl)
+        if 1.0 <= lvls <= 25.0:
+            return lvls * 3.8
+    except ValueError:
+        pass
+    return 10.0
+
+
+def _building_style_code(row: Any, idx: int) -> int:
+    """Assign architectural palette style: 0=limestone (Queen's iconic), 1=brick, 2=modern stone/glass."""
+    mat = str(row.get("material", "") or "").lower()
+    name = str(row.get("name", "") or "").lower()
+    if "brick" in mat:
+        return 1
+    if "limestone" in mat or "stone" in mat or any(
+        k in name for k in ("grant", "ontario", "summerhill", "douglas", "kingston", "miller", "stauffer")
+    ):
+        return 0
+    if "glass" in mat or "concrete" in mat or "metal" in mat:
+        return 2
+    # Queen's campus skews strongly limestone & historic brick
+    return [0, 0, 1, 2][idx % 4]
+
+
+def _hillshade(elev: np.ndarray, azimuth_deg: float = 315.0, altitude_deg: float = 45.0) -> np.ndarray:
+    """Compute a simple Lambertian hillshade array in [0, 1] for crisp terrain visualization."""
+    gy, gx = np.gradient(elev)
+    slope = np.pi / 2.0 - np.arctan(np.hypot(gx, gy))
+    aspect = np.arctan2(-gx, gy)
+    az = np.deg2rad(azimuth_deg)
+    alt = np.deg2rad(altitude_deg)
+    shaded = np.sin(alt) * np.sin(slope) + np.cos(alt) * np.cos(slope) * np.cos(az - aspect)
+    return np.clip((shaded + 1.0) / 2.0, 0.0, 1.0)
+
+
+def _render_dashboard(
+    cfg: RegionConfig,
+    rgb: np.ndarray,
+    ndvi: np.ndarray,
+    dtm: np.ndarray,
+    ndsm: np.ndarray,
+    surface_class: np.ndarray,
+    structure_height: np.ndarray,
+    out_path: Path,
+) -> None:
+    """Render a 6-panel GIS + remote sensing + Minecraft preview dashboard."""
+    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+    fig, axes = plt.subplots(2, 3, figsize=(18, 11.5), dpi=180)
+    fig.suptitle(
+        f"EarthCraft Stage 2 — {cfg.name} ({cfg.grid_width}×{cfg.grid_height} blocks @ {cfg.resolution_m}m/block)",
+        fontsize=15,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    # 1. True-color Sentinel-2 RGB
+    ax = axes[0, 0]
+    p2, p98 = np.percentile(rgb, (2, 98))
+    rgb_disp = np.clip((rgb - p2) / max(p98 - p2, 1e-6), 0.0, 1.0)
+    ax.imshow(rgb_disp)
+    ax.set_title("1. Sentinel-2 True Color (10m resampled)", fontsize=11, fontweight="bold")
+    ax.axis("off")
+
+    # 2. NDVI
+    ax = axes[0, 1]
+    im_ndvi = ax.imshow(ndvi, cmap="RdYlGn", vmin=-0.3, vmax=0.8)
+    ax.set_title("2. Vegetation Index (NDVI)", fontsize=11, fontweight="bold")
+    ax.axis("off")
+    fig.colorbar(im_ndvi, ax=ax, fraction=0.046, pad=0.04, label="NDVI")
+
+    # 3. Bare-earth DTM with hillshade
+    ax = axes[0, 2]
+    hs = _hillshade(dtm * 2.5)
+    im_dtm = ax.imshow(dtm, cmap="terrain")
+    ax.imshow(hs, cmap="gray", alpha=0.35)
+    ax.set_title("3. NRCan 1m LiDAR Ground Elevation (DTM)", fontsize=11, fontweight="bold")
+    ax.axis("off")
+    fig.colorbar(im_dtm, ax=ax, fraction=0.046, pad=0.04, label="Meters ASL")
+
+    # 4. Normalized DSM (height above ground: buildings & trees)
+    ax = axes[1, 0]
+    im_ndsm = ax.imshow(np.clip(ndsm, 0, 35), cmap="magma")
+    ax.set_title("4. Height Above Ground (nDSM = DSM − DTM)", fontsize=11, fontweight="bold")
+    ax.axis("off")
+    fig.colorbar(im_ndsm, ax=ax, fraction=0.046, pad=0.04, label="Height (m)")
+
+    # 5. Classified land cover
+    ax = axes[1, 1]
+    class_ids = sorted(CLASS_NAMES.keys())
+    cmap_lc = mcolors.ListedColormap([CLASS_COLORS_HEX[c] for c in class_ids])
+    norm_lc = mcolors.BoundaryNorm([c - 0.5 for c in class_ids] + [class_ids[-1] + 0.5], len(class_ids))
+    ax.imshow(surface_class, cmap=cmap_lc, norm=norm_lc, interpolation="nearest")
+    ax.set_title("5. Fused Land-Cover Classification", fontsize=11, fontweight="bold")
+    ax.axis("off")
+    handles = [Patch(facecolor=CLASS_COLORS_HEX[c], edgecolor="#333333", label=CLASS_NAMES[c]) for c in class_ids]
+    ax.legend(handles=handles, loc="lower left", fontsize=7.5, framealpha=0.9, ncol=2)
+
+    # 6. Top-down shaded Minecraft preview
+    ax = axes[1, 2]
+    mc_rgb = np.zeros((*surface_class.shape, 3), dtype=np.float32)
+    for cid, hex_col in CLASS_COLORS_HEX.items():
+        mc_rgb[surface_class == cid] = mcolors.to_rgb(hex_col)
+    total_elev = dtm + np.where(surface_class == CLASS_BUILDING, structure_height, 0.0)
+    total_elev += np.where(surface_class == CLASS_TREES, np.minimum(ndsm, 12.0) * 0.5, 0.0)
+    shade = 0.65 + 0.45 * _hillshade(total_elev, azimuth_deg=315, altitude_deg=50)
+    mc_shaded = np.clip(mc_rgb * shade[..., None], 0.0, 1.0)
+    ax.imshow(mc_shaded, interpolation="nearest")
+    ax.set_title("6. Shaded Top-Down Minecraft Preview", fontsize=11, fontweight="bold")
+    ax.axis("off")
+
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    plt.savefig(out_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+
+def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
+    """Run Stage 2: align all datasets, compute indices, classify land cover, and render dashboard."""
+    print(f"=== Stage 2: Geospatial Processing & Feature Fusion ({cfg.name}) ===")
+    DATA_PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+
+    width, height = cfg.grid_width, cfg.grid_height
+    minx, miny, maxx, maxy = cfg.utm_bounds()
+    master_transform = from_bounds(minx, miny, maxx, maxy, width, height)
+    grid_shape = (height, width)
+
+    # 1. Load & align rasters to master grid
+    print(f"  [Align] Projecting DTM, DSM, and Sentinel-2 onto {width}x{height} UTM grid ({cfg.resolution_m}m/px)...")
+    dtm = _fill_nans(
+        _reproject_to_grid(DATA_RAW_DIR / "hrdem_dtm.tif", cfg.utm_crs, master_transform, grid_shape)[0],
+        fallback=82.0,
+    )
+    dsm = _fill_nans(
+        _reproject_to_grid(DATA_RAW_DIR / "hrdem_dsm.tif", cfg.utm_crs, master_transform, grid_shape)[0],
+        fallback=82.0,
+    )
+    s2 = _reproject_to_grid(DATA_RAW_DIR / "sentinel2_bands.tif", cfg.utm_crs, master_transform, grid_shape)
+    blue = _fill_nans(s2[0])
+    green = _fill_nans(s2[1])
+    red = _fill_nans(s2[2])
+    nir = _fill_nans(s2[3])
+    swir1 = _fill_nans(s2[4])
+
+    # 2. Remote sensing indices & LiDAR height above ground (nDSM)
+    print("  [Remote Sensing] Computing NDVI, NDWI, NDBI, and LiDAR nDSM (DSM - DTM)...")
+    ndvi = (nir - red) / (nir + red + 1e-6)
+    ndwi = (green - nir) / (green + nir + 1e-6)
+    ndbi = (swir1 - nir) / (swir1 + nir + 1e-6)
+    ndsm = np.clip(dsm - dtm, 0.0, 80.0)
+
+    # 3. Rasterize OSM vector layers onto the exact same master grid
+    print("  [Vectors] Rasterizing OpenStreetMap buildings, roads, walkways, water, and fields...")
+    buildings_gdf = _load_osm_layer("osm_buildings.geojson", cfg.utm_crs)
+    roads_gdf = _load_osm_layer("osm_roads.geojson", cfg.utm_crs)
+    water_gdf = _load_osm_layer("osm_water.geojson", cfg.utm_crs)
+    landuse_gdf = _load_osm_layer("osm_landuse.geojson", cfg.utm_crs)
+
+    building_id_grid = np.zeros(grid_shape, dtype=np.int32)
+    building_style = np.zeros(grid_shape, dtype=np.uint8)
+    building_fallback_h = np.zeros(grid_shape, dtype=np.float32)
+
+    if not buildings_gdf.empty:
+        b_shapes = [(geom, idx + 1) for idx, geom in enumerate(buildings_gdf.geometry) if geom is not None]
+        if b_shapes:
+            building_id_grid = rasterize(
+                b_shapes, out_shape=grid_shape, transform=master_transform, fill=0, dtype=np.int32
+            )
+            style_shapes = [
+                (row.geometry, _building_style_code(row, idx))
+                for idx, row in buildings_gdf.iterrows()
+                if row.geometry is not None
+            ]
+            building_style = rasterize(
+                style_shapes, out_shape=grid_shape, transform=master_transform, fill=0, dtype=np.uint8
+            )
+            h_shapes = [
+                (row.geometry, _parse_building_height_fallback(row))
+                for _, row in buildings_gdf.iterrows()
+                if row.geometry is not None
+            ]
+            building_fallback_h = rasterize(
+                h_shapes, out_shape=grid_shape, transform=master_transform, fill=0.0, dtype=np.float32
+            )
+    buildings_mask = building_id_grid > 0
+
+    # Roads & walkways buffered by type
+    road_geoms = []
+    walkway_geoms = []
+    if not roads_gdf.empty:
+        major_hw = {"primary", "secondary", "tertiary", "trunk"}
+        street_hw = {"residential", "unclassified", "living_street"}
+        service_hw = {"service"}
+        walk_hw = {"footway", "path", "pedestrian", "cycleway", "steps"}
+        for _, row in roads_gdf.iterrows():
+            geom = row.geometry
+            if geom is None or geom.is_empty:
+                continue
+            hw = str(row.get("highway", ""))
+            if hw in major_hw:
+                road_geoms.append((geom.buffer(4.5), 1))
+            elif hw in street_hw:
+                road_geoms.append((geom.buffer(3.5), 1))
+            elif hw in service_hw:
+                road_geoms.append((geom.buffer(2.2), 1))
+            elif hw in walk_hw:
+                walkway_geoms.append((geom.buffer(1.4), 1))
+
+    roads_mask = (
+        rasterize(road_geoms, out_shape=grid_shape, transform=master_transform, fill=0, dtype=np.uint8) > 0
+        if road_geoms
+        else np.zeros(grid_shape, dtype=bool)
+    )
+    walkways_mask = (
+        rasterize(walkway_geoms, out_shape=grid_shape, transform=master_transform, fill=0, dtype=np.uint8) > 0
+        if walkway_geoms
+        else np.zeros(grid_shape, dtype=bool)
+    )
+
+    # Water polygons from OSM
+    water_polys = []
+    if not water_gdf.empty:
+        for _, row in water_gdf.iterrows():
+            geom = row.geometry
+            if geom is not None and geom.geom_type in ("Polygon", "MultiPolygon"):
+                water_polys.append((geom, 1))
+    osm_water_mask = (
+        rasterize(water_polys, out_shape=grid_shape, transform=master_transform, fill=0, dtype=np.uint8) > 0
+        if water_polys
+        else np.zeros(grid_shape, dtype=bool)
+    )
+
+    # Sports fields, parks/lawns, parking from OSM
+    sports_geoms, park_geoms, parking_geoms = [], [], []
+    if not landuse_gdf.empty:
+        for _, row in landuse_gdf.iterrows():
+            geom = row.geometry
+            if geom is None or geom.is_empty:
+                continue
+            leisure = str(row.get("leisure", "") or "")
+            landuse = str(row.get("landuse", "") or "")
+            natural = str(row.get("natural", "") or "")
+            amenity = str(row.get("amenity", "") or "")
+            if leisure in ("pitch", "stadium", "playground"):
+                sports_geoms.append((geom, 1))
+            elif leisure in ("park", "garden") or landuse in ("grass", "recreation_ground", "village_green", "forest") or natural in ("wood", "grassland"):
+                park_geoms.append((geom, 1))
+            elif amenity == "parking":
+                name_low = str(row.get("name", "") or "").lower()
+                if "garage" not in name_low:
+                    parking_geoms.append((geom, 1))
+
+    sports_mask = (
+        rasterize(sports_geoms, out_shape=grid_shape, transform=master_transform, fill=0, dtype=np.uint8) > 0
+        if sports_geoms
+        else np.zeros(grid_shape, dtype=bool)
+    )
+    park_mask = (
+        rasterize(park_geoms, out_shape=grid_shape, transform=master_transform, fill=0, dtype=np.uint8) > 0
+        if park_geoms
+        else np.zeros(grid_shape, dtype=bool)
+    )
+    parking_mask = (
+        rasterize(parking_geoms, out_shape=grid_shape, transform=master_transform, fill=0, dtype=np.uint8) > 0
+        if parking_geoms
+        else np.zeros(grid_shape, dtype=bool)
+    )
+
+    # 4. Multi-source land-cover classification
+    print("  [Classify] Fusing spectral indices + LiDAR nDSM + OSM features into land-cover classes...")
+    # Estimate Lake Ontario shoreline elevation from OSM water + low-DTM NDWI water pixels
+    spectral_water = (ndwi > 0.10) & (ndsm < 1.5) & (dtm < np.percentile(dtm, 15))
+    water_seed = osm_water_mask | spectral_water
+    if water_seed.any():
+        water_level_m = float(np.percentile(dtm[water_seed], 50))
+    else:
+        water_level_m = float(np.min(dtm)) - 0.5
+
+    # Combine OSM water with shoreline DTM/NDWI water detection
+    water_mask = (
+        osm_water_mask
+        | ((ndwi > 0.12) & (dtm <= water_level_m + 1.5) & (ndsm < 1.5))
+        | ((dtm <= water_level_m + 0.35) & (ndsm < 0.8) & ~buildings_mask & ~roads_mask)
+    )
+
+    surface_class = np.full(grid_shape, CLASS_BARE, dtype=np.uint8)
+    # Vegetation via NDVI or OSM green space
+    veg_mask = (ndvi >= 0.28) | park_mask
+    surface_class[veg_mask] = CLASS_GRASS
+    # Tree canopy where LiDAR nDSM shows >= 3m height over vegetated / non-building areas
+    tree_mask = ((ndvi >= 0.22) | park_mask) & (ndsm >= 3.0) & ~buildings_mask & ~roads_mask & ~sports_mask
+    surface_class[tree_mask] = CLASS_TREES
+    # Explicit campus features layered by priority
+    # Surface parking only where satellite NDVI confirms impervious surface (avoids underground garages!)
+    surface_class[parking_mask & (ndvi < 0.30)] = CLASS_ROAD
+    surface_class[sports_mask] = CLASS_SPORTS_FIELD
+    surface_class[walkways_mask] = CLASS_WALKWAY
+    surface_class[roads_mask] = CLASS_ROAD
+    surface_class[buildings_mask] = CLASS_BUILDING
+    surface_class[water_mask] = CLASS_WATER
+
+    # 5. Normalize elevations & structure heights to Minecraft block coordinates
+    print("  [Normalize] Mapping real-world meters to Minecraft Y-levels...")
+    ground_y = np.round(cfg.mc_sea_level + (dtm - water_level_m) * cfg.vertical_exaggeration).astype(np.int16)
+    ground_y = np.clip(ground_y, cfg.min_world_y + 12, cfg.max_world_y - 90)
+    # Carve subtle lakebed depth under Lake Ontario water
+    ground_y[water_mask] = cfg.mc_sea_level - 3
+
+    # Real LiDAR building heights (preserves Grant Hall tower & sloped roofs!), lightly smoothed
+    raw_bldg_h = np.where(buildings_mask, ndsm, 0.0)
+    smooth_bldg_h = _smooth_inside_mask(raw_bldg_h, buildings_mask)
+    # Where LiDAR height is unexpectedly low inside a building footprint, use OSM tag fallback
+    effective_bldg_h = np.where(
+        buildings_mask,
+        np.where(smooth_bldg_h >= 3.0, smooth_bldg_h, building_fallback_h),
+        0.0,
+    )
+    structure_height = np.round(np.clip(effective_bldg_h * cfg.vertical_exaggeration, 0.0, 65.0)).astype(np.int16)
+    # Also store tree height (in blocks) on CLASS_TREES pixels
+    tree_height = np.where(
+        surface_class == CLASS_TREES,
+        np.round(np.clip(ndsm * cfg.vertical_exaggeration, 4.0, 18.0)),
+        0,
+    ).astype(np.int16)
+
+    # 6. Save processed arrays & summary stats
+    grid_path = DATA_PROCESSED_DIR / f"{cfg.slug}_grid.npz"
+    np.savez_compressed(
+        grid_path,
+        ground_y=ground_y,
+        surface_class=surface_class,
+        structure_height=structure_height,
+        tree_height=tree_height,
+        building_style=building_style,
+        building_id=building_id_grid,
+        dtm=dtm.astype(np.float32),
+        ndsm=ndsm.astype(np.float32),
+        ndvi=ndvi.astype(np.float32),
+        ndwi=ndwi.astype(np.float32),
+        ndbi=ndbi.astype(np.float32),
+    )
+
+    total_px = int(surface_class.size)
+    class_pct = {
+        CLASS_NAMES[cid]: round(100.0 * float((surface_class == cid).sum()) / total_px, 2)
+        for cid in sorted(CLASS_NAMES.keys())
+    }
+    summary = {
+        "region": cfg.name,
+        "crs": cfg.utm_crs,
+        "grid_shape": [height, width],
+        "resolution_m": cfg.resolution_m,
+        "water_level_m_asl": round(water_level_m, 2),
+        "dtm_range_m": [round(float(dtm.min()), 2), round(float(dtm.max()), 2)],
+        "ground_y_range": [int(ground_y.min()), int(ground_y.max())],
+        "max_building_height_blocks": int(structure_height.max()),
+        "osm_building_count": int(len(buildings_gdf)),
+        "class_distribution_pct": class_pct,
+    }
+    summary_path = DATA_PROCESSED_DIR / f"{cfg.slug}_summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2))
+
+    # 7. Render 6-panel Matplotlib dashboard
+    rgb = np.stack([red, green, blue], axis=-1)
+    dashboard_path = FIGURES_DIR / f"{cfg.slug}_stage2_dashboard.png"
+    print(f"  [Visualize] Rendering 6-panel analysis dashboard to {dashboard_path.name}...")
+    _render_dashboard(cfg, rgb, ndvi, dtm, ndsm, surface_class, structure_height, dashboard_path)
+
+    print(f"  [Done] Saved {grid_path.name} and {dashboard_path.name}")
+    print("  [Summary] Land-cover mix:", ", ".join(f"{k}: {v}%" for k, v in class_pct.items() if v > 0))
+    return {"grid_path": grid_path, "summary": summary, "dashboard_path": dashboard_path}

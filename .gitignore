@@ -1,0 +1,17 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local prototype experiments (excluded from GitHub)
+prototype/
+
+# Large raw/processed geospatial data & generated Minecraft binaries
+data/raw/
+data/processed/
+outputs/minecraft/
+*.tiff
+*.tif
+*.mcfunction
+.DS_Store

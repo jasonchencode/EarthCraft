@@ -1,0 +1,671 @@
+"""Stage 3: Translate aligned Queen's University geospatial grids into Minecraft Java Edition.
+
+Generates BOTH output formats in outputs/minecraft/:
+  1. Native Minecraft Java Edition 1.20.4+ Anvil World Save (outputs/minecraft/EarthCraft_Queens/)
+     - Drop directly into .minecraft/saves/ and open in Minecraft Java!
+  2. Minecraft Java Datapack with .mcfunction scripts (outputs/minecraft/earthcraft_datapack/)
+     - Includes run-length-compressed /fill commands split into slices + a fast 128x128 Grant Hall preview.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import struct
+import time
+import zlib
+from pathlib import Path
+from typing import Any
+
+import nbtlib
+from nbtlib.tag import Byte, Compound, Double, Float, Int, List, Long, LongArray, String
+import numpy as np
+
+from .config import (
+    CLASS_BARE,
+    CLASS_BUILDING,
+    CLASS_GRASS,
+    CLASS_ROAD,
+    CLASS_SPORTS_FIELD,
+    CLASS_TREES,
+    CLASS_WALKWAY,
+    CLASS_WATER,
+    DATA_PROCESSED_DIR,
+    DEFAULT_CONFIG,
+    MINECRAFT_OUT_DIR,
+    RegionConfig,
+)
+
+# Minecraft Java 1.20.4 (DataVersion 3700) — loads directly in 1.20.4 and upgrades cleanly in 1.21+
+MC_DATA_VERSION = 3700
+MC_VERSION_NAME = "1.20.4"
+MC_PACK_FORMAT = 26  # 1.20.3 - 1.20.4 datapack format
+
+# Compact integer block IDs used during fast NumPy 3D voxel construction
+BLOCK_TABLE: list[tuple[str, dict[str, str] | None]] = [
+    ("minecraft:air", None),                                # 0
+    ("minecraft:bedrock", None),                            # 1
+    ("minecraft:stone", None),                              # 2
+    ("minecraft:dirt", None),                               # 3
+    ("minecraft:grass_block", None),                        # 4
+    ("minecraft:water", {"level": "0"}),                    # 5
+    ("minecraft:sand", None),                               # 6
+    ("minecraft:gray_concrete", None),                      # 7  (roads)
+    ("minecraft:stone_bricks", None),                       # 8  (walkways / trim)
+    ("minecraft:smooth_stone", None),                       # 9  (plazas)
+    ("minecraft:lime_concrete", None),                      # 10 (sports field stripe A)
+    ("minecraft:green_concrete", None),                     # 11 (sports field stripe B)
+    ("minecraft:smooth_sandstone", None),                   # 12 (Queen's limestone wall)
+    ("minecraft:bricks", None),                             # 13 (historic brick wall)
+    ("minecraft:light_gray_concrete", None),                # 14 (modern wall)
+    ("minecraft:deepslate_tiles", None),                    # 15 (roof dark)
+    ("minecraft:polished_andesite", None),                  # 16 (roof light/modern)
+    ("minecraft:light_blue_stained_glass", None),           # 17 (limestone/modern windows)
+    ("minecraft:glass", None),                              # 18 (brick building windows)
+    ("minecraft:oak_log", {"axis": "y"}),                   # 19 (oak trunk)
+    ("minecraft:birch_log", {"axis": "y"}),                 # 20 (birch trunk)
+    ("minecraft:oak_leaves", {"persistent": "true"}),       # 21 (oak canopy, no decay)
+    ("minecraft:birch_leaves", {"persistent": "true"}),     # 22 (birch canopy, no decay)
+]
+
+B_AIR = 0
+B_BEDROCK = 1
+B_STONE = 2
+B_DIRT = 3
+B_GRASS = 4
+B_WATER = 5
+B_SAND = 6
+B_ROAD = 7
+B_WALKWAY = 8
+B_PLAZA = 9
+B_FIELD_A = 10
+B_FIELD_B = 11
+B_LIMESTONE = 12
+B_BRICK = 13
+B_MODERN = 14
+B_ROOF_DARK = 15
+B_ROOF_LIGHT = 16
+B_WINDOW_BLUE = 17
+B_WINDOW_CLEAR = 18
+B_OAK_LOG = 19
+B_BIRCH_LOG = 20
+B_OAK_LEAVES = 21
+B_BIRCH_LEAVES = 22
+
+
+def _block_nbt(block_id: int) -> Compound:
+    name, props = BLOCK_TABLE[block_id]
+    if props:
+        return Compound(
+            {
+                "Name": String(name),
+                "Properties": Compound({k: String(v) for k, v in props.items()}),
+            }
+        )
+    return Compound({"Name": String(name)})
+
+
+def _block_cmd_str(block_id: int) -> str:
+    name, props = BLOCK_TABLE[block_id]
+    if props:
+        prop_str = ",".join(f"{k}={v}" for k, v in props.items())
+        return f"{name}[{prop_str}]"
+    return name
+
+
+def _build_voxel_volume(
+    cfg: RegionConfig,
+    ground_y: np.ndarray,
+    surface_class: np.ndarray,
+    structure_height: np.ndarray,
+    tree_height: np.ndarray,
+    building_style: np.ndarray,
+) -> tuple[np.ndarray, int]:
+    """Build a 3D uint8 voxel array indexed [y_idx, z, x] representing the campus diorama.
+
+    Returns (voxels, y_origin) where world Y = y_origin + y_idx.
+    """
+    h, w = ground_y.shape
+    y_origin = int(min(cfg.mc_sea_level - 12, int(ground_y.min()) - 6))
+    # Snap y_origin down to a multiple of 16 for clean Minecraft section alignment
+    y_origin = (y_origin // 16) * 16
+
+    max_feature_top = int((ground_y + np.maximum(structure_height, tree_height)).max()) + 6
+    y_max_world = min(cfg.max_world_y, ((max_feature_top // 16) + 1) * 16 - 1)
+    y_size = y_max_world - y_origin + 1
+
+    print(f"  [Voxels] Allocating {w}x{y_size}x{h} volume (Y={y_origin}..{y_max_world})...")
+    voxels = np.zeros((y_size, h, w), dtype=np.uint8)
+
+    # Local ground index inside the 3D array
+    gy_idx = (ground_y - y_origin).astype(np.int32)
+    sea_idx = cfg.mc_sea_level - y_origin
+    y_coords = np.arange(y_size, dtype=np.int32)[:, None, None]
+
+    # 1. Subsurface layers: bedrock at base, stone up to gy-3, dirt up to gy-1
+    voxels[0, :, :] = B_BEDROCK
+    stone_mask = (y_coords >= 1) & (y_coords < gy_idx[None, :, :] - 3)
+    dirt_mask = (y_coords >= np.maximum(1, gy_idx[None, :, :] - 3)) & (y_coords < gy_idx[None, :, :])
+    voxels[stone_mask] = B_STONE
+    voxels[dirt_mask] = B_DIRT
+
+    # 2. Surface layer per land-cover class
+    zz, xx = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
+    surf_block = np.full((h, w), B_PLAZA, dtype=np.uint8)
+    surf_block[surface_class == CLASS_GRASS] = B_GRASS
+    surf_block[surface_class == CLASS_TREES] = B_GRASS
+    surf_block[surface_class == CLASS_ROAD] = B_ROAD
+    surf_block[surface_class == CLASS_WALKWAY] = B_WALKWAY
+    surf_block[surface_class == CLASS_BARE] = B_PLAZA
+    surf_block[surface_class == CLASS_WATER] = B_SAND
+    # Sports field mowed turf stripes (every 4 blocks)
+    field_mask = surface_class == CLASS_SPORTS_FIELD
+    surf_block[field_mask] = np.where(((xx // 4) % 2) == 0, B_FIELD_A, B_FIELD_B)[field_mask]
+    # Building foundation
+    surf_block[surface_class == CLASS_BUILDING] = B_WALKWAY
+
+    voxels[gy_idx, zz, xx] = surf_block
+
+    # 3. Fill Lake Ontario water up to sea level
+    water_cols = surface_class == CLASS_WATER
+    if water_cols.any():
+        water_fill = water_cols[None, :, :] & (y_coords > gy_idx[None, :, :]) & (y_coords <= sea_idx)
+        voxels[water_fill] = B_WATER
+
+    # 4. Extrude Queen's buildings with real LiDAR heights, roof caps, and exterior windows
+    b_mask = (surface_class == CLASS_BUILDING) & (structure_height > 0)
+    if b_mask.any():
+        b_top = np.minimum(gy_idx + structure_height.astype(np.int32), y_size - 1)
+        # Detect exterior facade pixels (4-neighbor is not a building)
+        padded_b = np.pad(b_mask, 1, mode="constant", constant_values=False)
+        is_exterior = b_mask & ~(
+            padded_b[:-2, 1:-1] & padded_b[2:, 1:-1] & padded_b[1:-1, :-2] & padded_b[1:-1, 2:]
+        )
+
+        wall_block_map = np.where(
+            building_style == 0,
+            B_LIMESTONE,
+            np.where(building_style == 1, B_BRICK, B_MODERN),
+        ).astype(np.uint8)
+        roof_block_map = np.where(building_style == 2, B_ROOF_LIGHT, B_ROOF_DARK).astype(np.uint8)
+        win_block_map = np.where(building_style == 1, B_WINDOW_CLEAR, B_WINDOW_BLUE).astype(np.uint8)
+
+        # Fill building interior/walls slice-by-slice over only the building vertical range
+        min_by = int(gy_idx[b_mask].min()) + 1
+        max_by = int(b_top[b_mask].max())
+        horiz_win_pattern = ((xx + zz) % 2) == 0
+
+        for yi in range(min_by, max_by + 1):
+            active = b_mask & (yi > gy_idx) & (yi <= b_top)
+            if not active.any():
+                continue
+            is_roof = active & (yi == b_top)
+            is_wall = active & ~is_roof
+
+            # Place windows on exterior walls at floor heights (2, 3 mod 4) above ground floor
+            rel_h = yi - gy_idx
+            is_window = (
+                is_wall
+                & is_exterior
+                & (rel_h >= 2)
+                & (rel_h <= structure_height - 2)
+                & ((rel_h % 4) == 2)
+                & horiz_win_pattern
+            )
+            solid_wall = is_wall & ~is_window
+
+            layer = voxels[yi]
+            layer[solid_wall] = wall_block_map[solid_wall]
+            layer[is_window] = win_block_map[is_window]
+            layer[is_roof] = roof_block_map[is_roof]
+
+    # 5. Place procedural trees on CLASS_TREES using grid-spaced local height maxima
+    t_mask = (surface_class == CLASS_TREES) & (tree_height >= 4)
+    if t_mask.any():
+        spacing = 5
+        tree_count = 0
+        for z0 in range(2, h - 2, spacing):
+            for x0 in range(2, w - 2, spacing):
+                patch_m = t_mask[z0 : z0 + spacing, x0 : x0 + spacing]
+                if not patch_m.any():
+                    continue
+                patch_h = np.where(patch_m, tree_height[z0 : z0 + spacing, x0 : x0 + spacing], -1)
+                local_idx = int(np.argmax(patch_h))
+                dz, dx = divmod(local_idx, patch_h.shape[1])
+                tz, tx = z0 + dz, x0 + dx
+                th = int(tree_height[tz, tx])
+                if th < 4:
+                    continue
+
+                base_y = int(gy_idx[tz, tx]) + 1
+                trunk_h = max(2, min(th - 2, 10))
+                top_y = min(base_y + trunk_h, y_size - 4)
+                use_birch = ((tx * 31 + tz * 17) % 5) == 0
+                log_id = B_BIRCH_LOG if use_birch else B_OAK_LOG
+                leaf_id = B_BIRCH_LEAVES if use_birch else B_OAK_LEAVES
+
+                # Trunk
+                for yi in range(base_y, top_y + 1):
+                    if voxels[yi, tz, tx] == B_AIR:
+                        voxels[yi, tz, tx] = log_id
+
+                # Rounded multi-layer leaf crown
+                radius = 2 if th >= 7 else 1
+                for dy in range(-1, 3):
+                    cy = top_y + dy
+                    if cy < 1 or cy >= y_size:
+                        continue
+                    r = radius if dy <= 0 else max(1, radius - 1) if dy == 1 else 0
+                    for lz in range(max(0, tz - r), min(h, tz + r + 1)):
+                        for lx in range(max(0, tx - r), min(w, tx + r + 1)):
+                            if abs(lz - tz) == r and abs(lx - tx) == r and r >= 2 and dy != 0:
+                                continue
+                            if voxels[cy, lz, lx] == B_AIR:
+                                voxels[cy, lz, lx] = leaf_id
+                tree_count += 1
+        print(f"  [Trees] Placed {tree_count} LiDAR-scaled campus trees")
+
+    return voxels, y_origin
+
+
+def _pack_section_block_states(section_yzx: np.ndarray) -> Compound:
+    """Encode a 16x16x16 uint8 block array into Minecraft 1.16+ paletted block_states NBT."""
+    flat = section_yzx.reshape(4096)
+    unique_ids, inverse = np.unique(flat, return_inverse=True)
+    palette = List[Compound]([_block_nbt(int(bid)) for bid in unique_ids])
+
+    if len(unique_ids) == 1:
+        return Compound({"palette": palette})
+
+    bits = max(4, (len(unique_ids) - 1).bit_length())
+    entries_per_long = 64 // bits
+    num_longs = math.ceil(4096 / entries_per_long)
+
+    # Pad flat indices to an exact multiple of entries_per_long for vectorized packing
+    padded_len = num_longs * entries_per_long
+    padded = np.zeros(padded_len, dtype=np.uint64)
+    padded[:4096] = inverse.astype(np.uint64)
+    grouped = padded.reshape(num_longs, entries_per_long)
+
+    shifts = (np.arange(entries_per_long, dtype=np.uint64) * np.uint64(bits))[None, :]
+    packed_u64 = np.bitwise_or.reduce(grouped << shifts, axis=1)
+    packed_i64 = packed_u64.view(np.int64)
+
+    return Compound({"palette": palette, "data": LongArray(packed_i64)})
+
+
+def _build_chunk_nbt(
+    cx: int,
+    cz: int,
+    voxels: np.ndarray,
+    y_origin: int,
+) -> bytes:
+    """Serialize one 16x16 chunk into uncompressed NBT bytes for Minecraft Java 1.20.4+."""
+    y_size, h, w = voxels.shape
+    x0, z0 = cx * 16, cz * 16
+
+    # Extract 16x16 columns (pad with air if chunk extends past grid edge)
+    sub = voxels[:, z0 : min(z0 + 16, h), x0 : min(x0 + 16, w)]
+    if sub.shape[1] != 16 or sub.shape[2] != 16:
+        padded = np.zeros((y_size, 16, 16), dtype=np.uint8)
+        padded[:, : sub.shape[1], : sub.shape[2]] = sub
+        sub = padded
+
+    # World sections run from Y=-4 (-64..-49) to Y=19 (304..319)
+    min_sec = y_origin // 16
+    max_sec = (y_origin + y_size - 1) // 16
+    biomes_tag = Compound({"palette": List[String]([String("minecraft:plains")])})
+
+    sections: list[Compound] = []
+    for sec_y in range(-4, 20):
+        if min_sec <= sec_y <= max_sec:
+            ly0 = (sec_y - min_sec) * 16
+            sec_slice = sub[ly0 : ly0 + 16, :, :]
+            if sec_slice.shape[0] < 16:
+                buf = np.zeros((16, 16, 16), dtype=np.uint8)
+                buf[: sec_slice.shape[0], :, :] = sec_slice
+                sec_slice = buf
+            block_states = _pack_section_block_states(sec_slice)
+        else:
+            block_states = Compound({"palette": List[Compound]([_block_nbt(B_AIR)])})
+
+        sections.append(
+            Compound(
+                {
+                    "Y": Byte(sec_y),
+                    "biomes": biomes_tag,
+                    "block_states": block_states,
+                }
+            )
+        )
+
+    chunk_root = Compound(
+        {
+            "DataVersion": Int(MC_DATA_VERSION),
+            "xPos": Int(cx),
+            "yPos": Int(-4),
+            "zPos": Int(cz),
+            "Status": String("minecraft:full"),
+            "LastUpdate": Long(0),
+            "InhabitedTime": Long(0),
+            "isLightOn": Byte(0),
+            "sections": List[Compound](sections),
+            "block_entities": List[Compound]([]),
+            "block_ticks": List[Compound]([]),
+            "fluid_ticks": List[Compound]([]),
+        }
+    )
+
+    bio = io.BytesIO()
+    nbtlib.File(chunk_root).write(bio)
+    return bio.getvalue()
+
+
+def _write_region_file(region_path: Path, chunk_payloads: dict[tuple[int, int], bytes]) -> None:
+    """Write a standard Minecraft Anvil .mca region file from (local_x, local_z) -> raw NBT bytes."""
+    locations = bytearray(4096)
+    timestamps = bytearray(4096)
+    body = bytearray()
+    now = int(time.time())
+    sector_cursor = 2  # Sectors 0 and 1 are the 8192-byte header
+
+    for (lx, lz), raw_nbt in chunk_payloads.items():
+        compressed = zlib.compress(raw_nbt, level=6)
+        payload_len = len(compressed) + 1  # +1 for compression scheme byte
+        chunk_record = struct.pack(">IB", payload_len, 2) + compressed
+        sector_count = math.ceil(len(chunk_record) / 4096)
+        padded_record = chunk_record + b"\x00" * (sector_count * 4096 - len(chunk_record))
+
+        idx = (lx & 31) + (lz & 31) * 32
+        loc_val = (sector_cursor << 8) | (sector_count & 0xFF)
+        struct.pack_into(">I", locations, idx * 4, loc_val)
+        struct.pack_into(">I", timestamps, idx * 4, now)
+
+        body.extend(padded_record)
+        sector_cursor += sector_count
+
+    with open(region_path, "wb") as f:
+        f.write(locations)
+        f.write(timestamps)
+        f.write(body)
+
+
+def _write_level_dat(world_dir: Path, cfg: RegionConfig, spawn_xyz: tuple[int, int, int]) -> None:
+    """Write a valid Minecraft Java 1.20.4+ level.dat in Creative mode over a clean void/flat base."""
+    sx, sy, sz = spawn_xyz
+    now_ms = int(time.time() * 1000)
+
+    level_root = Compound(
+        {
+            "Data": Compound(
+                {
+                    "DataVersion": Int(MC_DATA_VERSION),
+                    "version": Int(19133),
+                    "Version": Compound(
+                        {
+                            "Id": Int(MC_DATA_VERSION),
+                            "Name": String(MC_VERSION_NAME),
+                            "Series": String("main"),
+                            "Snapshot": Byte(0),
+                        }
+                    ),
+                    "LevelName": String(f"EarthCraft - {cfg.name}"),
+                    "LastPlayed": Long(now_ms),
+                    "Time": Long(6000),
+                    "DayTime": Long(6000),
+                    "GameType": Int(1),  # Creative mode
+                    "Difficulty": Byte(1),
+                    "DifficultyLocked": Byte(0),
+                    "allowCommands": Byte(1),
+                    "initialized": Byte(1),
+                    "hardcore": Byte(0),
+                    "raining": Byte(0),
+                    "rainTime": Int(100000),
+                    "thundering": Byte(0),
+                    "thunderTime": Int(100000),
+                    "clearWeatherTime": Int(100000),
+                    "SpawnX": Int(sx),
+                    "SpawnY": Int(sy),
+                    "SpawnZ": Int(sz),
+                    "SpawnAngle": Float(0.0),
+                    "GameRules": Compound(
+                        {
+                            "doDaylightCycle": String("false"),
+                            "doWeatherCycle": String("false"),
+                            "doMobSpawning": String("false"),
+                            "doFireTick": String("false"),
+                        }
+                    ),
+                    "Player": Compound(
+                        {
+                            "Pos": List[Double]([Double(sx + 0.5), Double(sy), Double(sz + 0.5)]),
+                            "Rotation": List[Float]([Float(180.0), Float(25.0)]),
+                            "Dimension": String("minecraft:overworld"),
+                            "playerGameType": Int(1),
+                            "abilities": Compound(
+                                {
+                                    "mayfly": Byte(1),
+                                    "flying": Byte(1),
+                                    "instabuild": Byte(1),
+                                    "invulnerable": Byte(1),
+                                    "mayBuild": Byte(1),
+                                    "flySpeed": Float(0.08),
+                                    "walkSpeed": Float(0.1),
+                                }
+                            ),
+                        }
+                    ),
+                    "WorldGenSettings": Compound(
+                        {
+                            "bonus_chest": Byte(0),
+                            "generate_features": Byte(0),
+                            "seed": Long(1841),  # Year Queen's University was founded!
+                            "dimensions": Compound(
+                                {
+                                    "minecraft:overworld": Compound(
+                                        {
+                                            "type": String("minecraft:overworld"),
+                                            "generator": Compound(
+                                                {
+                                                    "type": String("minecraft:flat"),
+                                                    "settings": Compound(
+                                                        {
+                                                            "biome": String("minecraft:plains"),
+                                                            "features": Byte(0),
+                                                            "lakes": Byte(0),
+                                                            "layers": List[Compound](
+                                                                [
+                                                                    Compound(
+                                                                        {
+                                                                            "block": String("minecraft:bedrock"),
+                                                                            "height": Int(1),
+                                                                        }
+                                                                    )
+                                                                ]
+                                                            ),
+                                                            "structure_overrides": List[String]([]),
+                                                        }
+                                                    ),
+                                                }
+                                            ),
+                                        }
+                                    )
+                                }
+                            ),
+                        }
+                    ),
+                }
+            )
+        }
+    )
+
+    nbtlib.File(level_root, gzipped=True).save(world_dir / "level.dat")
+
+
+def export_java_world(
+    cfg: RegionConfig,
+    voxels: np.ndarray,
+    y_origin: int,
+    ground_y: np.ndarray,
+    structure_height: np.ndarray,
+) -> Path:
+    """Export the 3D voxel campus as a ready-to-play Minecraft Java Edition world folder."""
+    world_dir = MINECRAFT_OUT_DIR / f"EarthCraft_{cfg.slug}"
+    region_dir = world_dir / "region"
+    region_dir.mkdir(parents=True, exist_ok=True)
+
+    y_size, h, w = voxels.shape
+    num_cx = math.ceil(w / 16)
+    num_cz = math.ceil(h / 16)
+    total_chunks = num_cx * num_cz
+    print(f"  [Java World] Writing {total_chunks} chunks ({num_cx}x{num_cz}) to {world_dir.name}/...")
+
+    regions: dict[tuple[int, int], dict[tuple[int, int], bytes]] = {}
+    for cz in range(num_cz):
+        for cx in range(num_cx):
+            rx, rz = cx >> 5, cz >> 5
+            raw_nbt = _build_chunk_nbt(cx, cz, voxels, y_origin)
+            regions.setdefault((rx, rz), {})[(cx & 31, cz & 31)] = raw_nbt
+
+    for (rx, rz), payloads in regions.items():
+        rpath = region_dir / f"r.{rx}.{rz}.mca"
+        _write_region_file(rpath, payloads)
+
+    # Spawn hovering above the center of campus looking out over Queen's
+    cx_mid, cz_mid = w // 2, h // 2
+    spawn_y = int(ground_y[cz_mid, cx_mid] + structure_height[cz_mid, cx_mid]) + 28
+    _write_level_dat(world_dir, cfg, (cx_mid, spawn_y, cz_mid))
+    print(f"  [Java World] Saved {len(regions)} region file(s) + level.dat -> {world_dir}")
+    return world_dir
+
+
+def _emit_rle_fill_commands(
+    voxels: np.ndarray,
+    y_origin: int,
+    x_start: int,
+    x_end: int,
+    z_start: int,
+    z_end: int,
+    x_offset: int = 0,
+    z_offset: int = 0,
+) -> list[str]:
+    """Compress non-air blocks into X-axis /fill run-length commands for .mcfunction export."""
+    cmds: list[str] = []
+    y_size = voxels.shape[0]
+    for yi in range(y_size):
+        wy = y_origin + yi
+        plane = voxels[yi, z_start:z_end, x_start:x_end]
+        if not plane.any():
+            continue
+        for lz in range(plane.shape[0]):
+            row = plane[lz]
+            if not row.any():
+                continue
+            wz = (z_start + lz) - z_offset
+            x = 0
+            row_len = len(row)
+            while x < row_len:
+                bid = int(row[x])
+                if bid == B_AIR:
+                    x += 1
+                    continue
+                x2 = x + 1
+                while x2 < row_len and int(row[x2]) == bid:
+                    x2 += 1
+                wx1 = (x_start + x) - x_offset
+                wx2 = (x_start + x2 - 1) - x_offset
+                bname = _block_cmd_str(bid)
+                if wx1 == wx2:
+                    cmds.append(f"setblock ~{wx1} {wy} ~{wz} {bname}")
+                else:
+                    cmds.append(f"fill ~{wx1} {wy} ~{wz} ~{wx2} {wy} ~{wz} {bname}")
+                x = x2
+    return cmds
+
+
+def export_datapack(cfg: RegionConfig, voxels: np.ndarray, y_origin: int) -> Path:
+    """Export a loadable Minecraft Java datapack with chunked .mcfunction slices + quick preview."""
+    dp_dir = MINECRAFT_OUT_DIR / f"earthcraft_{cfg.slug}_datapack"
+    fn_dir = dp_dir / "data" / "earthcraft" / "functions"
+    fn_dir.mkdir(parents=True, exist_ok=True)
+
+    # pack.mcmeta
+    pack_meta = {
+        "pack": {
+            "pack_format": MC_PACK_FORMAT,
+            "description": f"EarthCraft: {cfg.name} geospatial terrain & campus builder",
+        }
+    }
+    (dp_dir / "pack.mcmeta").write_text(json.dumps(pack_meta, indent=2))
+
+    _, h, w = voxels.shape
+
+    # 1. Fast 96x96 central campus preview (Grant Hall area) — runs in a single /function call!
+    pw = min(96, w)
+    ph = min(96, h)
+    px0, pz0 = (w - pw) // 2, (h - ph) // 2
+    preview_cmds = _emit_rle_fill_commands(
+        voxels, y_origin, px0, px0 + pw, pz0, pz0 + ph, x_offset=px0, z_offset=pz0
+    )
+    preview_path = fn_dir / "build_preview_96x96.mcfunction"
+    preview_path.write_text(
+        f"# EarthCraft 96x96 Central Campus Preview ({len(preview_cmds)} commands)\n"
+        + "\n".join(preview_cmds)
+        + "\n"
+    )
+
+    # 2. Full campus broken into 64-block-wide Z-strips so each slice stays well within command limits
+    strip_size = 64
+    slice_names: list[str] = []
+    total_cmds = 0
+    for idx, z0 in enumerate(range(0, h, strip_size)):
+        z1 = min(h, z0 + strip_size)
+        cmds = _emit_rle_fill_commands(voxels, y_origin, 0, w, z0, z1)
+        sname = f"slice_{idx:02d}"
+        slice_names.append(sname)
+        total_cmds += len(cmds)
+        (fn_dir / f"{sname}.mcfunction").write_text(
+            f"# EarthCraft strip Z={z0}..{z1 - 1} ({len(cmds)} commands)\n"
+            + "\n".join(cmds)
+            + "\n"
+        )
+
+    # Master launcher function
+    master_lines = [
+        f"# EarthCraft Full Campus Builder ({w}x{h}, {total_cmds} RLE commands across {len(slice_names)} slices)",
+        "# Tip: run `/gamerule maxCommandChainLength 2000000` first, or invoke individual slices:",
+        *[f"function earthcraft:{sname}" for sname in slice_names],
+    ]
+    (fn_dir / "build_all.mcfunction").write_text("\n".join(master_lines) + "\n")
+
+    print(
+        f"  [Datapack] Saved {len(slice_names)} full-campus slices ({total_cmds:,} RLE commands) "
+        f"+ 96x96 preview ({len(preview_cmds):,} commands) -> {dp_dir}"
+    )
+    return dp_dir
+
+
+def run_stage3(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
+    """Run Stage 3: load Stage 2 arrays and generate both Java Edition world & .mcfunction datapack."""
+    print(f"=== Stage 3: Minecraft World Generation ({cfg.name}) ===")
+    MINECRAFT_OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    grid_path = DATA_PROCESSED_DIR / f"{cfg.slug}_grid.npz"
+    if not grid_path.exists():
+        raise FileNotFoundError(f"Processed grid not found at {grid_path}. Run Stage 2 first.")
+
+    data = np.load(grid_path)
+    ground_y = data["ground_y"]
+    surface_class = data["surface_class"]
+    structure_height = data["structure_height"]
+    tree_height = data["tree_height"]
+    building_style = data["building_style"]
+
+    voxels, y_origin = _build_voxel_volume(
+        cfg, ground_y, surface_class, structure_height, tree_height, building_style
+    )
+
+    world_dir = export_java_world(cfg, voxels, y_origin, ground_y, structure_height)
+    datapack_dir = export_datapack(cfg, voxels, y_origin)
+    return {"world_dir": world_dir, "datapack_dir": datapack_dir}

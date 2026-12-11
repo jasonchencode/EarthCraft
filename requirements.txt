@@ -1,0 +1,8 @@
+numpy>=2.0.0
+rasterio>=1.4.0
+geopandas>=1.0.0
+shapely>=2.0.0
+pyproj>=3.7.0
+matplotlib>=3.9.0
+requests>=2.31.0
+nbtlib>=2.0.4
