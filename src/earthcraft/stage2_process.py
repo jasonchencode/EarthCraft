@@ -17,6 +17,7 @@ import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 import numpy as np
+from PIL import Image
 import rasterio
 from rasterio.enums import Resampling
 from rasterio.features import rasterize
@@ -35,7 +36,6 @@ from .config import (
     CLASS_WALKWAY,
     CLASS_WATER,
     DATA_PROCESSED_DIR,
-    DATA_RAW_DIR,
     DEFAULT_CONFIG,
     FIGURES_DIR,
     RegionConfig,
@@ -113,8 +113,8 @@ def _smooth_inside_mask(values: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return out
 
 
-def _load_osm_layer(filename: str, utm_crs: str) -> gpd.GeoDataFrame:
-    path = DATA_RAW_DIR / filename
+def _load_osm_layer(raw_dir: Path, filename: str, utm_crs: str) -> gpd.GeoDataFrame:
+    path = raw_dir / filename
     if not path.exists():
         return gpd.GeoDataFrame({"geometry": []}, crs=utm_crs)
     gdf = gpd.read_file(path)
@@ -169,6 +169,29 @@ def _hillshade(elev: np.ndarray, azimuth_deg: float = 315.0, altitude_deg: float
     return np.clip((shaded + 1.0) / 2.0, 0.0, 1.0)
 
 
+def _compute_mc_preview_rgb(
+    surface_class: np.ndarray,
+    dtm: np.ndarray,
+    ndsm: np.ndarray,
+    structure_height: np.ndarray,
+) -> np.ndarray:
+    """Build a shaded top-down RGB preview image in [0, 1] used for both dashboard and world icon."""
+    mc_rgb = np.zeros((*surface_class.shape, 3), dtype=np.float32)
+    for cid, hex_col in CLASS_COLORS_HEX.items():
+        mc_rgb[surface_class == cid] = mcolors.to_rgb(hex_col)
+    total_elev = dtm + np.where(surface_class == CLASS_BUILDING, structure_height, 0.0)
+    total_elev += np.where(surface_class == CLASS_TREES, np.minimum(ndsm, 12.0) * 0.5, 0.0)
+    shade = 0.65 + 0.45 * _hillshade(total_elev, azimuth_deg=315, altitude_deg=50)
+    return np.clip(mc_rgb * shade[..., None], 0.0, 1.0)
+
+
+def _save_world_icon(mc_shaded: np.ndarray, icon_path: Path) -> None:
+    """Save a crisp 64x64 Minecraft Singleplayer world icon PNG from the top-down preview."""
+    img_u8 = np.clip(np.round(mc_shaded * 255.0), 0, 255).astype(np.uint8)
+    img = Image.fromarray(img_u8, mode="RGB").resize((64, 64), Image.Resampling.LANCZOS)
+    img.save(icon_path, format="PNG")
+
+
 def _render_dashboard(
     cfg: RegionConfig,
     rgb: np.ndarray,
@@ -176,7 +199,8 @@ def _render_dashboard(
     dtm: np.ndarray,
     ndsm: np.ndarray,
     surface_class: np.ndarray,
-    structure_height: np.ndarray,
+    mc_shaded: np.ndarray,
+    has_lidar_dsm: bool,
     out_path: Path,
 ) -> None:
     """Render a 6-panel GIS + remote sensing + Minecraft preview dashboard."""
@@ -209,14 +233,16 @@ def _render_dashboard(
     hs = _hillshade(dtm * 2.5)
     im_dtm = ax.imshow(dtm, cmap="terrain")
     ax.imshow(hs, cmap="gray", alpha=0.35)
-    ax.set_title("3. NRCan 1m LiDAR Ground Elevation (DTM)", fontsize=11, fontweight="bold")
+    elev_title = "3. NRCan 1m LiDAR Ground Elevation (DTM)" if has_lidar_dsm else "3. Copernicus Global Elevation (DEM)"
+    ax.set_title(elev_title, fontsize=11, fontweight="bold")
     ax.axis("off")
     fig.colorbar(im_dtm, ax=ax, fraction=0.046, pad=0.04, label="Meters ASL")
 
     # 4. Normalized DSM (height above ground: buildings & trees)
     ax = axes[1, 0]
     im_ndsm = ax.imshow(np.clip(ndsm, 0, 35), cmap="magma")
-    ax.set_title("4. Height Above Ground (nDSM = DSM − DTM)", fontsize=11, fontweight="bold")
+    ndsm_title = "4. Height Above Ground (nDSM = DSM − DTM)" if has_lidar_dsm else "4. Structure Height Model (OSM + NDVI)"
+    ax.set_title(ndsm_title, fontsize=11, fontweight="bold")
     ax.axis("off")
     fig.colorbar(im_ndsm, ax=ax, fraction=0.046, pad=0.04, label="Height (m)")
 
@@ -233,13 +259,6 @@ def _render_dashboard(
 
     # 6. Top-down shaded Minecraft preview
     ax = axes[1, 2]
-    mc_rgb = np.zeros((*surface_class.shape, 3), dtype=np.float32)
-    for cid, hex_col in CLASS_COLORS_HEX.items():
-        mc_rgb[surface_class == cid] = mcolors.to_rgb(hex_col)
-    total_elev = dtm + np.where(surface_class == CLASS_BUILDING, structure_height, 0.0)
-    total_elev += np.where(surface_class == CLASS_TREES, np.minimum(ndsm, 12.0) * 0.5, 0.0)
-    shade = 0.65 + 0.45 * _hillshade(total_elev, azimuth_deg=315, altitude_deg=50)
-    mc_shaded = np.clip(mc_rgb * shade[..., None], 0.0, 1.0)
     ax.imshow(mc_shaded, interpolation="nearest")
     ax.set_title("6. Shaded Top-Down Minecraft Preview", fontsize=11, fontweight="bold")
     ax.axis("off")
@@ -259,18 +278,24 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     minx, miny, maxx, maxy = cfg.utm_bounds()
     master_transform = from_bounds(minx, miny, maxx, maxy, width, height)
     grid_shape = (height, width)
+    raw_dir = cfg.raw_dir
+
+    elev_meta_path = raw_dir / "elevation_meta.json"
+    has_lidar_dsm = True
+    if elev_meta_path.exists():
+        has_lidar_dsm = bool(json.loads(elev_meta_path.read_text()).get("has_lidar_dsm", True))
 
     # 1. Load & align rasters to master grid
-    print(f"  [Align] Projecting DTM, DSM, and Sentinel-2 onto {width}x{height} UTM grid ({cfg.resolution_m}m/px)...")
+    print(f"  [Align] Projecting DTM, DSM, and Sentinel-2 onto {width}x{height} {cfg.utm_crs} grid ({cfg.resolution_m}m/px)...")
     dtm = _fill_nans(
-        _reproject_to_grid(DATA_RAW_DIR / "hrdem_dtm.tif", cfg.utm_crs, master_transform, grid_shape)[0],
+        _reproject_to_grid(raw_dir / "hrdem_dtm.tif", cfg.utm_crs, master_transform, grid_shape)[0],
         fallback=82.0,
     )
     dsm = _fill_nans(
-        _reproject_to_grid(DATA_RAW_DIR / "hrdem_dsm.tif", cfg.utm_crs, master_transform, grid_shape)[0],
+        _reproject_to_grid(raw_dir / "hrdem_dsm.tif", cfg.utm_crs, master_transform, grid_shape)[0],
         fallback=82.0,
     )
-    s2 = _reproject_to_grid(DATA_RAW_DIR / "sentinel2_bands.tif", cfg.utm_crs, master_transform, grid_shape)
+    s2 = _reproject_to_grid(raw_dir / "sentinel2_bands.tif", cfg.utm_crs, master_transform, grid_shape)
     blue = _fill_nans(s2[0])
     green = _fill_nans(s2[1])
     red = _fill_nans(s2[2])
@@ -278,7 +303,7 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     swir1 = _fill_nans(s2[4])
 
     # 2. Remote sensing indices & LiDAR height above ground (nDSM)
-    print("  [Remote Sensing] Computing NDVI, NDWI, NDBI, and LiDAR nDSM (DSM - DTM)...")
+    print("  [Remote Sensing] Computing NDVI, NDWI, NDBI, and height above ground (nDSM)...")
     ndvi = (nir - red) / (nir + red + 1e-6)
     ndwi = (green - nir) / (green + nir + 1e-6)
     ndbi = (swir1 - nir) / (swir1 + nir + 1e-6)
@@ -286,10 +311,10 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
 
     # 3. Rasterize OSM vector layers onto the exact same master grid
     print("  [Vectors] Rasterizing OpenStreetMap buildings, roads, walkways, water, and fields...")
-    buildings_gdf = _load_osm_layer("osm_buildings.geojson", cfg.utm_crs)
-    roads_gdf = _load_osm_layer("osm_roads.geojson", cfg.utm_crs)
-    water_gdf = _load_osm_layer("osm_water.geojson", cfg.utm_crs)
-    landuse_gdf = _load_osm_layer("osm_landuse.geojson", cfg.utm_crs)
+    buildings_gdf = _load_osm_layer(raw_dir, "osm_buildings.geojson", cfg.utm_crs)
+    roads_gdf = _load_osm_layer(raw_dir, "osm_roads.geojson", cfg.utm_crs)
+    water_gdf = _load_osm_layer(raw_dir, "osm_water.geojson", cfg.utm_crs)
+    landuse_gdf = _load_osm_layer(raw_dir, "osm_landuse.geojson", cfg.utm_crs)
 
     building_id_grid = np.zeros(grid_shape, dtype=np.int32)
     building_style = np.zeros(grid_shape, dtype=np.uint8)
@@ -382,7 +407,14 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
                 park_geoms.append((geom, 1))
             elif amenity == "parking":
                 name_low = str(row.get("name", "") or "").lower()
-                if "garage" not in name_low:
+                parking_type = str(row.get("parking", "") or "").lower()
+                layer_raw = str(row.get("layer", "") or "").strip()
+                is_underground = (
+                    "garage" in name_low
+                    or parking_type == "underground"
+                    or layer_raw.startswith("-")
+                )
+                if not is_underground:
                     parking_geoms.append((geom, 1))
 
     sports_mask = (
@@ -422,8 +454,11 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     # Vegetation via NDVI or OSM green space
     veg_mask = (ndvi >= 0.28) | park_mask
     surface_class[veg_mask] = CLASS_GRASS
-    # Tree canopy where LiDAR nDSM shows >= 3m height over vegetated / non-building areas
-    tree_mask = ((ndvi >= 0.22) | park_mask) & (ndsm >= 3.0) & ~buildings_mask & ~roads_mask & ~sports_mask
+    # Tree canopy: LiDAR nDSM >= 3m where available, else dense NDVI >= 0.55 for global Copernicus mode
+    if has_lidar_dsm:
+        tree_mask = ((ndvi >= 0.22) | park_mask) & (ndsm >= 3.0) & ~buildings_mask & ~roads_mask & ~sports_mask
+    else:
+        tree_mask = (ndvi >= 0.55) & ~buildings_mask & ~roads_mask & ~sports_mask
     surface_class[tree_mask] = CLASS_TREES
     # Explicit campus features layered by priority
     # Surface parking only where satellite NDVI confirms impervious surface (avoids underground garages!)
@@ -452,11 +487,17 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     )
     structure_height = np.round(np.clip(effective_bldg_h * cfg.vertical_exaggeration, 0.0, 65.0)).astype(np.int16)
     # Also store tree height (in blocks) on CLASS_TREES pixels
+    est_tree_m = ndsm if has_lidar_dsm else np.where(surface_class == CLASS_TREES, 6.0 + 6.0 * np.clip(ndvi - 0.5, 0.0, 0.4), 0.0)
     tree_height = np.where(
         surface_class == CLASS_TREES,
-        np.round(np.clip(ndsm * cfg.vertical_exaggeration, 4.0, 18.0)),
+        np.round(np.clip(est_tree_m * cfg.vertical_exaggeration, 4.0, 18.0)),
         0,
     ).astype(np.int16)
+
+    # Render top-down preview & 64x64 Minecraft world icon
+    mc_shaded = _compute_mc_preview_rgb(surface_class, dtm, ndsm, structure_height)
+    icon_path = DATA_PROCESSED_DIR / f"{cfg.slug}_icon.png"
+    _save_world_icon(mc_shaded, icon_path)
 
     # 6. Save processed arrays & summary stats
     grid_path = DATA_PROCESSED_DIR / f"{cfg.slug}_grid.npz"
@@ -499,8 +540,9 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     rgb = np.stack([red, green, blue], axis=-1)
     dashboard_path = FIGURES_DIR / f"{cfg.slug}_stage2_dashboard.png"
     print(f"  [Visualize] Rendering 6-panel analysis dashboard to {dashboard_path.name}...")
-    _render_dashboard(cfg, rgb, ndvi, dtm, ndsm, surface_class, structure_height, dashboard_path)
+    ndsm_vis = ndsm if has_lidar_dsm else np.maximum(structure_height.astype(np.float32), tree_height.astype(np.float32))
+    _render_dashboard(cfg, rgb, ndvi, dtm, ndsm_vis, surface_class, mc_shaded, has_lidar_dsm, dashboard_path)
 
-    print(f"  [Done] Saved {grid_path.name} and {dashboard_path.name}")
+    print(f"  [Done] Saved {grid_path.name}, {icon_path.name}, and {dashboard_path.name}")
     print("  [Summary] Land-cover mix:", ", ".join(f"{k}: {v}%" for k, v in class_pct.items() if v > 0))
-    return {"grid_path": grid_path, "summary": summary, "dashboard_path": dashboard_path}
+    return {"grid_path": grid_path, "icon_path": icon_path, "summary": summary, "dashboard_path": dashboard_path}

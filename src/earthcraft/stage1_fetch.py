@@ -1,9 +1,12 @@
-"""Stage 1: Programmatically fetch real-world geospatial datasets for Queen's University campus.
+"""Stage 1: Programmatically fetch real-world geospatial datasets for any target region.
 
-Datasets retrieved and saved into data/raw/:
-  1. NRCan HRDEM 1m LiDAR DTM & DSM (Cloud-Optimized GeoTIFFs via Geo.ca STAC)
-  2. Sentinel-2 L2A Multispectral (B02 Blue, B03 Green, B04 Red, B08 NIR, B11 SWIR1 via Earth Search STAC)
-  3. OpenStreetMap vector layers (buildings, roads/walkways, water, landuse/sports fields via Overpass API)
+Datasets retrieved and saved into data/raw/<slug>/:
+  1. Elevation:
+     - Primary (Canada): NRCan HRDEM 1m LiDAR DTM & DSM (Geo.ca STAC COGs)
+     - Global Fallback: Copernicus GLO-30 30m DEM (Element84 Earth Search STAC)
+  2. Satellite Imagery: Sentinel-2 L2A (Blue, Green, Red, NIR, SWIR1 via Earth Search STAC)
+  3. Vector Features: OpenStreetMap (buildings, roads/walkways, water, landuse/sports fields)
+     - Uses fast OSM API v0.6 /map.json first for compact regions, with Overpass API fallback.
 """
 
 from __future__ import annotations
@@ -19,10 +22,10 @@ from rasterio.enums import Resampling
 from rasterio.transform import from_bounds
 from rasterio.vrt import WarpedVRT
 import requests
-from shapely.geometry import LineString, Polygon, mapping, shape
+from shapely.geometry import LineString, Polygon
 from shapely.ops import polygonize
 
-from .config import DATA_RAW_DIR, DEFAULT_CONFIG, RegionConfig
+from .config import DEFAULT_CONFIG, RegionConfig
 
 NRCAN_STAC_URL = "https://datacube.services.geo.ca/stac/api/search"
 EARTH_SEARCH_STAC_URL = "https://earth-search.aws.element84.com/v1/search"
@@ -33,8 +36,9 @@ OVERPASS_URLS = [
 ]
 
 
-def _ensure_dirs() -> None:
-    DATA_RAW_DIR.mkdir(parents=True, exist_ok=True)
+def _ensure_dirs(cfg: RegionConfig) -> Path:
+    cfg.raw_dir.mkdir(parents=True, exist_ok=True)
+    return cfg.raw_dir
 
 
 def _clip_cog_to_utm(
@@ -80,49 +84,93 @@ def _clip_cog_to_utm(
     return out_path
 
 
-def fetch_hrdem(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[str, Path]:
-    """Fetch 1-meter LiDAR DTM (bare earth) and DSM (surface) from NRCan HRDEM STAC."""
-    _ensure_dirs()
-    dtm_path = DATA_RAW_DIR / "hrdem_dtm.tif"
-    dsm_path = DATA_RAW_DIR / "hrdem_dsm.tif"
+def _fetch_copernicus_dem(
+    cfg: RegionConfig, dtm_path: Path, dsm_path: Path, meta_path: Path
+) -> dict[str, Path]:
+    """Global fallback: fetch Copernicus GLO-30 DEM via Element84 Earth Search STAC."""
+    bbox_wgs = list(cfg.wgs84_bounds(pad_m=100.0))
+    print("  [Elevation] Outside NRCan 1m LiDAR coverage; falling back to global Copernicus GLO-30 DEM...")
+    resp = requests.post(
+        EARTH_SEARCH_STAC_URL,
+        json={"collections": ["cop-dem-glo-30"], "bbox": bbox_wgs, "limit": 4},
+        timeout=30,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Copernicus DEM STAC error {resp.status_code}: {resp.text[:250]}")
+    features = resp.json().get("features", [])
+    if not features:
+        raise RuntimeError(f"No Copernicus DEM tiles found for bbox {bbox_wgs}")
+
+    dem_href = features[0]["assets"]["data"]["href"]
+    utm_bounds = cfg.utm_bounds()
+    _clip_cog_to_utm(dem_href, dtm_path, cfg.utm_crs, utm_bounds, resolution_m=cfg.resolution_m)
+    # Without LiDAR DSM, copy bare-earth DEM so Stage 2 uses OSM building levels & NDVI trees
+    dsm_path.write_bytes(dtm_path.read_bytes())
+    meta_path.write_text(
+        json.dumps(
+            {"source": "copernicus_glo30", "tile_id": features[0]["id"], "has_lidar_dsm": False},
+            indent=2,
+        )
+    )
+    print(f"  [Elevation] Saved global Copernicus DEM ({features[0]['id']}) -> {dtm_path.name}")
+    return {"dtm": dtm_path, "dsm": dsm_path}
+
+
+def fetch_elevation(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[str, Path]:
+    """Fetch 1m NRCan HRDEM LiDAR DTM & DSM (Canada), or fall back to global Copernicus GLO-30 DEM."""
+    raw_dir = _ensure_dirs(cfg)
+    dtm_path = raw_dir / "hrdem_dtm.tif"
+    dsm_path = raw_dir / "hrdem_dsm.tif"
+    meta_path = raw_dir / "elevation_meta.json"
 
     if not force and dtm_path.exists() and dsm_path.exists():
-        print("  [HRDEM] Using cached DTM & DSM in data/raw/")
+        print(f"  [Elevation] Using cached DTM & DSM in data/raw/{cfg.slug}/")
         return {"dtm": dtm_path, "dsm": dsm_path}
 
     bbox_wgs = list(cfg.wgs84_bounds(pad_m=50.0))
-    print(f"  [HRDEM] Searching NRCan 1m LiDAR mosaic for {cfg.name}...")
-    resp = requests.post(
-        NRCAN_STAC_URL,
-        json={"collections": ["hrdem-mosaic-1m"], "bbox": bbox_wgs, "limit": 5},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    features = resp.json().get("features", [])
+    print(f"  [Elevation] Checking NRCan 1m LiDAR HRDEM mosaic for {cfg.name}...")
+    features: list[dict[str, Any]] = []
+    try:
+        resp = requests.post(
+            NRCAN_STAC_URL,
+            json={"collections": ["hrdem-mosaic-1m"], "bbox": bbox_wgs, "limit": 5},
+            timeout=25,
+        )
+        if resp.ok:
+            features = resp.json().get("features", [])
+    except Exception as err:
+        print(f"  [Elevation] NRCan STAC unavailable ({err}); trying global DEM fallback...")
+
     if not features:
-        raise RuntimeError(f"No HRDEM 1m tiles found for bbox {bbox_wgs}")
+        return _fetch_copernicus_dem(cfg, dtm_path, dsm_path, meta_path)
 
     feature = features[0]
     assets = feature["assets"]
     dtm_href = assets["dtm"]["href"]
     dsm_href = assets["dsm"]["href"]
-    print(f"  [HRDEM] Found tile '{feature['id']}', clipping 1m DTM and DSM...")
+    print(f"  [Elevation] Found NRCan 1m LiDAR tile '{feature['id']}', clipping DTM and DSM...")
 
     utm_bounds = cfg.utm_bounds()
     _clip_cog_to_utm(dtm_href, dtm_path, cfg.utm_crs, utm_bounds, resolution_m=1.0)
     _clip_cog_to_utm(dsm_href, dsm_path, cfg.utm_crs, utm_bounds, resolution_m=1.0)
-    print(f"  [HRDEM] Saved {dtm_path.name} and {dsm_path.name}")
+    meta_path.write_text(
+        json.dumps(
+            {"source": "nrcan_hrdem_1m", "tile_id": feature["id"], "has_lidar_dsm": True},
+            indent=2,
+        )
+    )
+    print(f"  [Elevation] Saved {dtm_path.name} and {dsm_path.name}")
     return {"dtm": dtm_path, "dsm": dsm_path}
 
 
 def fetch_sentinel2(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> Path:
     """Fetch cloud-free Sentinel-2 L2A bands (Blue, Green, Red, NIR, SWIR1) via Earth Search STAC."""
-    _ensure_dirs()
-    s2_path = DATA_RAW_DIR / "sentinel2_bands.tif"
-    meta_path = DATA_RAW_DIR / "sentinel2_meta.json"
+    raw_dir = _ensure_dirs(cfg)
+    s2_path = raw_dir / "sentinel2_bands.tif"
+    meta_path = raw_dir / "sentinel2_meta.json"
 
     if not force and s2_path.exists():
-        print("  [Sentinel-2] Using cached bands in data/raw/")
+        print(f"  [Sentinel-2] Using cached bands in data/raw/{cfg.slug}/")
         return s2_path
 
     bbox_wgs = list(cfg.wgs84_bounds(pad_m=100.0))
@@ -139,13 +187,21 @@ def fetch_sentinel2(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> 
         raise RuntimeError(f"Earth Search STAC error {resp.status_code}: {resp.text[:300]}")
     features = resp.json().get("features", [])
     if not features:
-        raise RuntimeError("No cloud-free Sentinel-2 L2A scenes found for Queen's University.")
+        # Retry with relaxed cloud threshold for cloudier regions
+        payload["query"] = {"eo:cloud_cover": {"lt": 40}}
+        resp = requests.post(EARTH_SEARCH_STAC_URL, json=payload, timeout=30)
+        resp.raise_for_status()
+        features = resp.json().get("features", [])
+    if not features:
+        raise RuntimeError(f"No Sentinel-2 L2A scenes found for {cfg.name}.")
 
-    # Prefer summer peak-green months (June-August) with lowest cloud cover
+    # Prefer summer peak-green months (June-August in Northern Hemisphere, Dec-Feb in Southern)
+    summer_months = (6, 7, 8) if cfg.center_lat >= 0 else (12, 1, 2)
+
     def _scene_rank(feat: dict[str, Any]) -> tuple[int, float]:
         dt = feat["properties"].get("datetime", "")
         month = int(dt[5:7]) if len(dt) >= 7 else 1
-        in_summer = 0 if month in (6, 7, 8) else 1
+        in_summer = 0 if month in summer_months else 1
         cloud = float(feat["properties"].get("eo:cloud_cover", 100.0))
         return (in_summer, cloud)
 
@@ -158,10 +214,9 @@ def fetch_sentinel2(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> 
 
     band_keys = ["blue", "green", "red", "nir", "swir16"]
     minx, miny, maxx, maxy = cfg.utm_bounds()
-    # Keep native 10m resolution in raw storage (fast, faithful to sensor)
     res = 10.0
-    width = int(round((maxx - minx) / res))
-    height = int(round((maxy - miny) / res))
+    width = max(4, int(round((maxx - minx) / res)))
+    height = max(4, int(round((maxy - miny) / res)))
     dst_transform = from_bounds(minx, miny, maxx, maxy, width, height)
 
     gdal_env = {
@@ -217,20 +272,21 @@ def fetch_sentinel2(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> 
 
 
 def _fetch_osm_map_api(west: float, south: float, east: float, north: float) -> dict[str, Any]:
-    """Fast fallback: OSM API v0.6 /map.json returns all elements in a small bbox in ~1s."""
+    """Fast primary fetcher for compact AOIs: OSM API v0.6 /map.json returns in ~1-2s."""
     url = f"https://api.openstreetmap.org/api/0.6/map.json?bbox={west:.6f},{south:.6f},{east:.6f},{north:.6f}"
     resp = requests.get(
         url,
-        headers={"User-Agent": "EarthCraft-QueensGIS/1.0", "Accept": "application/json"},
-        timeout=30,
+        headers={"User-Agent": "EarthCraft-GIS/1.0", "Accept": "application/json"},
+        timeout=25,
     )
     resp.raise_for_status()
     raw = resp.json()
-    # Build node lookup so ways have inline geometry matching Overpass `out body geom` format
+
     nodes: dict[int, dict[str, float]] = {}
     for el in raw.get("elements", []):
         if el.get("type") == "node":
             nodes[el["id"]] = {"lat": el["lat"], "lon": el["lon"]}
+
     ways_by_id: dict[int, list[dict[str, float]]] = {}
     enriched: list[dict[str, Any]] = []
     for el in raw.get("elements", []):
@@ -241,6 +297,7 @@ def _fetch_osm_map_api(west: float, south: float, east: float, north: float) -> 
                 el_copy = dict(el)
                 el_copy["geometry"] = geom
                 enriched.append(el_copy)
+
     for el in raw.get("elements", []):
         if el.get("type") == "relation" and "tags" in el:
             el_copy = dict(el)
@@ -252,20 +309,47 @@ def _fetch_osm_map_api(west: float, south: float, east: float, north: float) -> 
                 members.append(m_copy)
             el_copy["members"] = members
             enriched.append(el_copy)
+
     return {"elements": enriched}
 
 
-def _query_overpass(query: str, bbox_wgs: tuple[float, float, float, float]) -> dict[str, Any]:
+def _query_osm(
+    cfg: RegionConfig, bbox_wgs: tuple[float, float, float, float]
+) -> dict[str, Any]:
+    """Fetch OSM elements quickly: try OSM API v0.6 first for compact regions, then Overpass."""
+    west, south, east, north = bbox_wgs
     errors: list[str] = []
+
+    if cfg.width_m <= 1200 and cfg.height_m <= 1200:
+        try:
+            print("  [OSM] Fetching campus vectors via fast OSM API v0.6 /map.json...")
+            return _fetch_osm_map_api(west, south, east, north)
+        except Exception as err:
+            errors.append(f"OSM API v0.6 -> {err}")
+            print("  [OSM] OSM API v0.6 unavailable; falling back to Overpass API...")
+
+    bbox_str = f"{south:.6f},{west:.6f},{north:.6f},{east:.6f}"
+    query = f"""
+    [out:json][timeout:20];
+    (
+      way["building"]({bbox_str});
+      relation["building"]({bbox_str});
+      way["highway"]({bbox_str});
+      way["natural"="water"]({bbox_str});
+      way["natural"="coastline"]({bbox_str});
+      way["leisure"~"pitch|park|garden|playground|stadium"]({bbox_str});
+      way["landuse"~"grass|meadow|recreation_ground|forest|village_green"]({bbox_str});
+      way["natural"~"wood|scrub|grassland"]({bbox_str});
+      way["amenity"="parking"]({bbox_str});
+    );
+    out body geom;
+    """
     for url in OVERPASS_URLS:
         try:
             resp = requests.post(
                 url,
                 data={"data": query},
-                headers={
-                    "User-Agent": "EarthCraft-QueensGIS/1.0",
-                    "Accept": "application/json",
-                },
+                headers={"User-Agent": "EarthCraft-GIS/1.0", "Accept": "application/json"},
                 timeout=25,
             )
             if not resp.ok:
@@ -275,12 +359,6 @@ def _query_overpass(query: str, bbox_wgs: tuple[float, float, float, float]) -> 
         except Exception as err:
             errors.append(f"{url} -> {err}")
 
-    # Fast fallback to OSM API v0.6 /map.json for small campus-sized AOIs
-    print("  [OSM] Overpass busy; falling back to OSM API v0.6 /map.json...")
-    try:
-        return _fetch_osm_map_api(*bbox_wgs)
-    except Exception as err:
-        errors.append(f"OSM API v0.6 -> {err}")
     raise RuntimeError("All OSM endpoints failed:\n  " + "\n  ".join(errors))
 
 
@@ -330,40 +408,21 @@ def _extract_multipolygon_from_relation(el: dict[str, Any]) -> list[Polygon]:
 
 
 def fetch_osm(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[str, Path]:
-    """Fetch OpenStreetMap buildings, roads/walkways, water, and landuse polygons for Queen's."""
-    _ensure_dirs()
+    """Fetch OpenStreetMap buildings, roads/walkways, water, and landuse polygons."""
+    raw_dir = _ensure_dirs(cfg)
     out_paths = {
-        "buildings": DATA_RAW_DIR / "osm_buildings.geojson",
-        "roads": DATA_RAW_DIR / "osm_roads.geojson",
-        "water": DATA_RAW_DIR / "osm_water.geojson",
-        "landuse": DATA_RAW_DIR / "osm_landuse.geojson",
+        "buildings": raw_dir / "osm_buildings.geojson",
+        "roads": raw_dir / "osm_roads.geojson",
+        "water": raw_dir / "osm_water.geojson",
+        "landuse": raw_dir / "osm_landuse.geojson",
     }
 
     if not force and all(p.exists() for p in out_paths.values()):
-        print("  [OSM] Using cached GeoJSON layers in data/raw/")
+        print(f"  [OSM] Using cached GeoJSON layers in data/raw/{cfg.slug}/")
         return out_paths
 
-    west, south, east, north = cfg.wgs84_bounds(pad_m=80.0)
-    bbox_str = f"{south:.6f},{west:.6f},{north:.6f},{east:.6f}"
-    print(f"  [OSM] Querying Overpass API for Queen's campus features...")
-
-    # Note: omit relation["natural"="water"] so Overpass doesn't download all of Lake Ontario
-    query = f"""
-    [out:json][timeout:20];
-    (
-      way["building"]({bbox_str});
-      relation["building"]({bbox_str});
-      way["highway"]({bbox_str});
-      way["natural"="water"]({bbox_str});
-      way["natural"="coastline"]({bbox_str});
-      way["leisure"~"pitch|park|garden|playground|stadium"]({bbox_str});
-      way["landuse"~"grass|meadow|recreation_ground|forest|village_green"]({bbox_str});
-      way["natural"~"wood|scrub|grassland"]({bbox_str});
-      way["amenity"="parking"]({bbox_str});
-    );
-    out body geom;
-    """
-    data = _query_overpass(query, (west, south, east, north))
+    bbox_wgs = cfg.wgs84_bounds(pad_m=80.0)
+    data = _query_osm(cfg, bbox_wgs)
 
     buildings_rows: list[dict[str, Any]] = []
     roads_rows: list[dict[str, Any]] = []
@@ -374,7 +433,6 @@ def fetch_osm(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[s
         tags = el.get("tags", {})
         etype = el.get("type")
 
-        # Buildings (polygons & multipolygons)
         if "building" in tags:
             polys = []
             if etype == "way" and "geometry" in el:
@@ -398,7 +456,6 @@ def fetch_osm(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[s
                 )
             continue
 
-        # Roads & walkways (linestrings)
         if "highway" in tags and etype == "way" and "geometry" in el:
             pts = [(p["lon"], p["lat"]) for p in el["geometry"]]
             if len(pts) >= 2:
@@ -413,17 +470,12 @@ def fetch_osm(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[s
                 )
             continue
 
-        # Water features
         if tags.get("natural") in ("water", "coastline"):
             if tags.get("natural") == "coastline" and etype == "way" and "geometry" in el:
                 pts = [(p["lon"], p["lat"]) for p in el["geometry"]]
                 if len(pts) >= 2:
                     water_rows.append(
-                        {
-                            "osm_id": el.get("id"),
-                            "kind": "coastline",
-                            "geometry": LineString(pts),
-                        }
+                        {"osm_id": el.get("id"), "kind": "coastline", "geometry": LineString(pts)}
                     )
             else:
                 polys = []
@@ -434,16 +486,9 @@ def fetch_osm(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[s
                 elif etype == "relation":
                     polys.extend(_extract_multipolygon_from_relation(el))
                 for p in polys:
-                    water_rows.append(
-                        {
-                            "osm_id": el.get("id"),
-                            "kind": "water",
-                            "geometry": p,
-                        }
-                    )
+                    water_rows.append({"osm_id": el.get("id"), "kind": "water", "geometry": p})
             continue
 
-        # Sports fields, parks, grass, woods, parking
         if any(k in tags for k in ("leisure", "landuse", "natural", "amenity")):
             if etype == "way" and "geometry" in el:
                 p = _extract_polygon_from_geom(el["geometry"])
@@ -456,6 +501,8 @@ def fetch_osm(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[s
                             "landuse": tags.get("landuse", ""),
                             "natural": tags.get("natural", ""),
                             "amenity": tags.get("amenity", ""),
+                            "parking": tags.get("parking", ""),
+                            "layer": tags.get("layer", ""),
                             "geometry": p,
                         }
                     )
@@ -482,7 +529,7 @@ def fetch_osm(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[s
 def run_stage1(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[str, Any]:
     """Run all Stage 1 data fetches."""
     print(f"=== Stage 1: Fetching Real-World Geospatial Data ({cfg.name}) ===")
-    hrdem = fetch_hrdem(cfg, force=force)
+    elev = fetch_elevation(cfg, force=force)
     s2 = fetch_sentinel2(cfg, force=force)
     osm = fetch_osm(cfg, force=force)
-    return {"hrdem": hrdem, "sentinel2": s2, "osm": osm}
+    return {"elevation": elev, "sentinel2": s2, "osm": osm}

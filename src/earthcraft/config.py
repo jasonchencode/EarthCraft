@@ -1,7 +1,11 @@
-"""Central configuration for the EarthCraft pipeline (Queen's University, Kingston, ON)."""
+"""Central configuration for the EarthCraft pipeline (defaults to Queen's University, Kingston, ON)."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
+
 from pyproj import Transformer
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -11,6 +15,20 @@ FIGURES_DIR = PROJECT_ROOT / "outputs" / "figures"
 MINECRAFT_OUT_DIR = PROJECT_ROOT / "outputs" / "minecraft"
 
 
+def slugify(text: str) -> str:
+    """Convert a human-readable place name into a clean filesystem/world slug."""
+    s = re.sub(r"[^a-zA-Z0-9]+", "_", text.strip().lower()).strip("_")
+    return s or "earthcraft_region"
+
+
+def utm_crs_for_latlon(lat: float, lon: float) -> str:
+    """Return the WGS84 UTM EPSG code (true meters) for any (lat, lon) on Earth."""
+    zone = int((lon + 180.0) // 6.0) + 1
+    zone = max(1, min(60, zone))
+    epsg = (32600 if lat >= 0 else 32700) + zone
+    return f"EPSG:{epsg}"
+
+
 @dataclass(frozen=True)
 class RegionConfig:
     """Geographic region and Minecraft mapping settings."""
@@ -18,12 +36,12 @@ class RegionConfig:
     name: str = "Queen's University Campus, Kingston, ON"
     slug: str = "queens_campus"
 
-    # Center point covering Grant Hall, Tindall Field, Stauffer Library, & Lake Ontario shoreline
+    # Center point covering Grant Hall, Tindall Field, Nixon Field, & University Ave
     center_lat: float = 44.2252
     center_lon: float = -76.4955
 
-    # Target projected CRS (UTM Zone 18N — true meters for Kingston, Ontario)
-    utm_crs: str = "EPSG:32618"
+    # Target projected CRS (auto-computed from lat/lon if left empty)
+    utm_crs: str = ""
 
     # Physical footprint in meters (width_m x height_m) and block resolution (meters per Minecraft block)
     # 512m x 512m at 1.0 m/block -> 512x512 blocks (32x32 chunks, fits cleanly in 1 Anvil region!)
@@ -31,7 +49,7 @@ class RegionConfig:
     height_m: int = 512
     resolution_m: float = 1.0
 
-    # Vertical mapping: Lake Ontario (~75m ASL) -> Minecraft sea level (Y = 62)
+    # Vertical mapping: local water/low elevation -> Minecraft sea level (Y = 62)
     mc_sea_level: int = 62
     vertical_exaggeration: float = 1.0
     max_world_y: int = 319
@@ -39,7 +57,15 @@ class RegionConfig:
 
     # Remote sensing search window (summer leaf-on scenes for crisp NDVI)
     s2_date_range: str = "2024-06-01T00:00:00Z/2025-09-30T23:59:59Z"
-    s2_max_cloud_cover: int = 10
+    s2_max_cloud_cover: int = 15
+
+    def __post_init__(self) -> None:
+        if not self.utm_crs:
+            object.__setattr__(self, "utm_crs", utm_crs_for_latlon(self.center_lat, self.center_lon))
+
+    @property
+    def raw_dir(self) -> Path:
+        return DATA_RAW_DIR / self.slug
 
     @property
     def grid_width(self) -> int:
@@ -53,7 +79,6 @@ class RegionConfig:
         """Return (minx, miny, maxx, maxy) in target UTM CRS."""
         to_utm = Transformer.from_crs("EPSG:4326", self.utm_crs, always_xy=True)
         cx, cy = to_utm.transform(self.center_lon, self.center_lat)
-        # Snap origin to clean integer meters
         cx, cy = round(cx), round(cy)
         half_w = self.width_m / 2.0
         half_h = self.height_m / 2.0
@@ -79,7 +104,7 @@ CLASS_BUILDING = 6
 CLASS_SPORTS_FIELD = 7
 
 CLASS_NAMES = {
-    CLASS_WATER: "Water (Lake Ontario)",
+    CLASS_WATER: "Water",
     CLASS_GRASS: "Grass / Lawn",
     CLASS_TREES: "Tree Canopy",
     CLASS_ROAD: "Road / Asphalt",

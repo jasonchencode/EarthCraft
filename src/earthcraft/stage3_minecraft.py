@@ -12,6 +12,9 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
+import platform
+import shutil
 import struct
 import time
 import zlib
@@ -391,8 +394,18 @@ def _write_region_file(region_path: Path, chunk_payloads: dict[tuple[int, int], 
         f.write(body)
 
 
-def _write_level_dat(world_dir: Path, cfg: RegionConfig, spawn_xyz: tuple[int, int, int]) -> None:
-    """Write a valid Minecraft Java 1.20.4+ level.dat in Creative mode over a clean void/flat base."""
+def _write_level_dat(
+    world_dir: Path,
+    cfg: RegionConfig,
+    spawn_xyz: tuple[int, int, int],
+    yaw: float = 142.0,
+    pitch: float = 20.0,
+) -> None:
+    """Write a standard vanilla Minecraft Java 1.20.4+ level.dat (no Experimental Settings warning).
+
+    Includes all three standard vanilla dimensions (overworld flat, vanilla nether, vanilla end)
+    and vanilla DataPacks so Minecraft classifies the world lifecycle as STABLE.
+    """
     sx, sy, sz = spawn_xyz
     now_ms = int(time.time() * 1000)
 
@@ -410,10 +423,17 @@ def _write_level_dat(world_dir: Path, cfg: RegionConfig, spawn_xyz: tuple[int, i
                             "Snapshot": Byte(0),
                         }
                     ),
+                    "DataPacks": Compound(
+                        {
+                            "Enabled": List[String]([String("vanilla")]),
+                            "Disabled": List[String]([]),
+                        }
+                    ),
+                    "enabled_features": List[String]([String("minecraft:vanilla")]),
                     "LevelName": String(f"EarthCraft - {cfg.name}"),
                     "LastPlayed": Long(now_ms),
-                    "Time": Long(6000),
-                    "DayTime": Long(6000),
+                    "Time": Long(2200),
+                    "DayTime": Long(2200),  # Crisp morning sun with angled architectural shadows
                     "GameType": Int(1),  # Creative mode
                     "Difficulty": Byte(1),
                     "DifficultyLocked": Byte(0),
@@ -428,7 +448,7 @@ def _write_level_dat(world_dir: Path, cfg: RegionConfig, spawn_xyz: tuple[int, i
                     "SpawnX": Int(sx),
                     "SpawnY": Int(sy),
                     "SpawnZ": Int(sz),
-                    "SpawnAngle": Float(0.0),
+                    "SpawnAngle": Float(yaw),
                     "GameRules": Compound(
                         {
                             "doDaylightCycle": String("false"),
@@ -440,7 +460,7 @@ def _write_level_dat(world_dir: Path, cfg: RegionConfig, spawn_xyz: tuple[int, i
                     "Player": Compound(
                         {
                             "Pos": List[Double]([Double(sx + 0.5), Double(sy), Double(sz + 0.5)]),
-                            "Rotation": List[Float]([Float(180.0), Float(25.0)]),
+                            "Rotation": List[Float]([Float(yaw), Float(pitch)]),
                             "Dimension": String("minecraft:overworld"),
                             "playerGameType": Int(1),
                             "abilities": Compound(
@@ -460,7 +480,7 @@ def _write_level_dat(world_dir: Path, cfg: RegionConfig, spawn_xyz: tuple[int, i
                         {
                             "bonus_chest": Byte(0),
                             "generate_features": Byte(0),
-                            "seed": Long(1841),  # Year Queen's University was founded!
+                            "seed": Long(1841),
                             "dimensions": Compound(
                                 {
                                     "minecraft:overworld": Compound(
@@ -490,7 +510,40 @@ def _write_level_dat(world_dir: Path, cfg: RegionConfig, spawn_xyz: tuple[int, i
                                                 }
                                             ),
                                         }
-                                    )
+                                    ),
+                                    "minecraft:the_nether": Compound(
+                                        {
+                                            "type": String("minecraft:the_nether"),
+                                            "generator": Compound(
+                                                {
+                                                    "type": String("minecraft:noise"),
+                                                    "settings": String("minecraft:nether"),
+                                                    "biome_source": Compound(
+                                                        {
+                                                            "type": String("minecraft:multi_noise"),
+                                                            "preset": String("minecraft:nether"),
+                                                        }
+                                                    ),
+                                                }
+                                            ),
+                                        }
+                                    ),
+                                    "minecraft:the_end": Compound(
+                                        {
+                                            "type": String("minecraft:the_end"),
+                                            "generator": Compound(
+                                                {
+                                                    "type": String("minecraft:noise"),
+                                                    "settings": String("minecraft:end"),
+                                                    "biome_source": Compound(
+                                                        {
+                                                            "type": String("minecraft:the_end"),
+                                                        }
+                                                    ),
+                                                }
+                                            ),
+                                        }
+                                    ),
                                 }
                             ),
                         }
@@ -512,6 +565,8 @@ def export_java_world(
 ) -> Path:
     """Export the 3D voxel campus as a ready-to-play Minecraft Java Edition world folder."""
     world_dir = MINECRAFT_OUT_DIR / f"EarthCraft_{cfg.slug}"
+    if world_dir.exists():
+        shutil.rmtree(world_dir)
     region_dir = world_dir / "region"
     region_dir.mkdir(parents=True, exist_ok=True)
 
@@ -532,11 +587,20 @@ def export_java_world(
         rpath = region_dir / f"r.{rx}.{rz}.mca"
         _write_region_file(rpath, payloads)
 
-    # Spawn hovering above the center of campus looking out over Queen's
-    cx_mid, cz_mid = w // 2, h // 2
-    spawn_y = int(ground_y[cz_mid, cx_mid] + structure_height[cz_mid, cx_mid]) + 28
-    _write_level_dat(world_dir, cfg, (cx_mid, spawn_y, cz_mid))
-    print(f"  [Java World] Saved {len(regions)} region file(s) + level.dat -> {world_dir}")
+    # Spawn hovering at a scenic SE vantage point looking NW across the heart of the diorama
+    sx = int(round(w * 0.68))
+    sz = int(round(h * 0.68))
+    sx = max(0, min(w - 1, sx))
+    sz = max(0, min(h - 1, sz))
+    spawn_y = int(ground_y[sz, sx] + structure_height[sz, sx]) + 42
+    _write_level_dat(world_dir, cfg, (sx, spawn_y, sz), yaw=142.0, pitch=20.0)
+
+    # Copy custom 64x64 Singleplayer thumbnail icon if Stage 2 generated it
+    icon_src = DATA_PROCESSED_DIR / f"{cfg.slug}_icon.png"
+    if icon_src.exists():
+        shutil.copy2(icon_src, world_dir / "icon.png")
+
+    print(f"  [Java World] Saved {len(regions)} region file(s) + level.dat + icon.png -> {world_dir}")
     return world_dir
 
 
@@ -585,15 +649,22 @@ def _emit_rle_fill_commands(
 
 
 def export_datapack(cfg: RegionConfig, voxels: np.ndarray, y_origin: int) -> Path:
-    """Export a loadable Minecraft Java datapack with chunked .mcfunction slices + quick preview."""
+    """Export a loadable Minecraft Java datapack compatible with 1.20.4 through 1.21+ / 26.x."""
     dp_dir = MINECRAFT_OUT_DIR / f"earthcraft_{cfg.slug}_datapack"
-    fn_dir = dp_dir / "data" / "earthcraft" / "functions"
-    fn_dir.mkdir(parents=True, exist_ok=True)
+    if dp_dir.exists():
+        shutil.rmtree(dp_dir)
+    # 1.21+ / 26.x uses singular `function/`; 1.20.4 uses plural `functions/`
+    fn_dirs = [
+        dp_dir / "data" / "earthcraft" / "function",
+        dp_dir / "data" / "earthcraft" / "functions",
+    ]
+    for d in fn_dirs:
+        d.mkdir(parents=True, exist_ok=True)
 
-    # pack.mcmeta
     pack_meta = {
         "pack": {
-            "pack_format": MC_PACK_FORMAT,
+            "pack_format": 48,
+            "supported_formats": {"min_inclusive": 26, "max_inclusive": 99},
             "description": f"EarthCraft: {cfg.name} geospatial terrain & campus builder",
         }
     }
@@ -601,21 +672,25 @@ def export_datapack(cfg: RegionConfig, voxels: np.ndarray, y_origin: int) -> Pat
 
     _, h, w = voxels.shape
 
-    # 1. Fast 96x96 central campus preview (Grant Hall area) — runs in a single /function call!
+    def _write_fn(filename: str, text: str) -> None:
+        for d in fn_dirs:
+            (d / filename).write_text(text)
+
+    # 1. Fast 96x96 central campus preview — runs in a single /function call
     pw = min(96, w)
     ph = min(96, h)
     px0, pz0 = (w - pw) // 2, (h - ph) // 2
     preview_cmds = _emit_rle_fill_commands(
         voxels, y_origin, px0, px0 + pw, pz0, pz0 + ph, x_offset=px0, z_offset=pz0
     )
-    preview_path = fn_dir / "build_preview_96x96.mcfunction"
-    preview_path.write_text(
-        f"# EarthCraft 96x96 Central Campus Preview ({len(preview_cmds)} commands)\n"
+    _write_fn(
+        "build_preview_96x96.mcfunction",
+        f"# EarthCraft 96x96 Central Preview ({len(preview_cmds)} commands)\n"
         + "\n".join(preview_cmds)
-        + "\n"
+        + "\n",
     )
 
-    # 2. Full campus broken into 64-block-wide Z-strips so each slice stays well within command limits
+    # 2. Full region broken into 64-block-wide Z-strips
     strip_size = 64
     slice_names: list[str] = []
     total_cmds = 0
@@ -625,28 +700,70 @@ def export_datapack(cfg: RegionConfig, voxels: np.ndarray, y_origin: int) -> Pat
         sname = f"slice_{idx:02d}"
         slice_names.append(sname)
         total_cmds += len(cmds)
-        (fn_dir / f"{sname}.mcfunction").write_text(
+        _write_fn(
+            f"{sname}.mcfunction",
             f"# EarthCraft strip Z={z0}..{z1 - 1} ({len(cmds)} commands)\n"
             + "\n".join(cmds)
-            + "\n"
+            + "\n",
         )
 
-    # Master launcher function
     master_lines = [
-        f"# EarthCraft Full Campus Builder ({w}x{h}, {total_cmds} RLE commands across {len(slice_names)} slices)",
+        f"# EarthCraft Full Builder ({w}x{h}, {total_cmds} RLE commands across {len(slice_names)} slices)",
         "# Tip: run `/gamerule maxCommandChainLength 2000000` first, or invoke individual slices:",
         *[f"function earthcraft:{sname}" for sname in slice_names],
     ]
-    (fn_dir / "build_all.mcfunction").write_text("\n".join(master_lines) + "\n")
+    _write_fn("build_all.mcfunction", "\n".join(master_lines) + "\n")
 
     print(
-        f"  [Datapack] Saved {len(slice_names)} full-campus slices ({total_cmds:,} RLE commands) "
+        f"  [Datapack] Saved {len(slice_names)} full slices ({total_cmds:,} RLE commands) "
         f"+ 96x96 preview ({len(preview_cmds):,} commands) -> {dp_dir}"
     )
     return dp_dir
 
 
-def run_stage3(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
+def detect_minecraft_saves_dir() -> Path | None:
+    """Auto-detect the default Minecraft Java Edition saves/ directory on macOS, Windows, or Linux."""
+    system = platform.system()
+    candidates: list[Path] = []
+    if system == "Darwin":
+        candidates.append(Path.home() / "Library" / "Application Support" / "minecraft" / "saves")
+    elif system == "Windows":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            candidates.append(Path(appdata) / ".minecraft" / "saves")
+        candidates.append(Path.home() / "AppData" / "Roaming" / ".minecraft" / "saves")
+    else:
+        candidates.append(Path.home() / ".minecraft" / "saves")
+
+    for path in candidates:
+        if path.exists() and path.is_dir():
+            return path
+        if path.parent.exists() and path.parent.is_dir():
+            path.mkdir(parents=True, exist_ok=True)
+            return path
+    return None
+
+
+def install_world_to_minecraft(world_dir: Path, saves_dir: Path | None = None) -> Path:
+    """Copy a generated EarthCraft world folder directly into Minecraft Java's saves/ directory."""
+    target_saves = saves_dir or detect_minecraft_saves_dir()
+    if target_saves is None:
+        raise FileNotFoundError(
+            "Could not auto-detect your Minecraft Java 'saves/' directory. "
+            f"Please copy '{world_dir}' manually into your Minecraft saves/ folder."
+        )
+    dest = target_saves / world_dir.name
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(world_dir, dest)
+    print(f"  [Install] Installed world into Minecraft saves -> {dest}")
+    return dest
+
+
+def run_stage3(
+    cfg: RegionConfig = DEFAULT_CONFIG,
+    install_mc: bool = False,
+) -> dict[str, Any]:
     """Run Stage 3: load Stage 2 arrays and generate both Java Edition world & .mcfunction datapack."""
     print(f"=== Stage 3: Minecraft World Generation ({cfg.name}) ===")
     MINECRAFT_OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -668,4 +785,13 @@ def run_stage3(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
 
     world_dir = export_java_world(cfg, voxels, y_origin, ground_y, structure_height)
     datapack_dir = export_datapack(cfg, voxels, y_origin)
-    return {"world_dir": world_dir, "datapack_dir": datapack_dir}
+
+    installed_dir: Path | None = None
+    if install_mc:
+        installed_dir = install_world_to_minecraft(world_dir)
+
+    return {
+        "world_dir": world_dir,
+        "datapack_dir": datapack_dir,
+        "installed_dir": installed_dir,
+    }

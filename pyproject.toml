@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "earthcraft"
+version = "1.0.0"
+description = "Translate real-world elevation, satellite imagery, and OpenStreetMap data into Minecraft Java Edition."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=2.0.0",
+    "rasterio>=1.4.0",
+    "geopandas>=1.0.0",
+    "shapely>=2.0.0",
+    "pyproj>=3.7.0",
+    "matplotlib>=3.9.0",
+    "requests>=2.31.0",
+    "nbtlib>=2.0.4",
+]
+
+[project.scripts]
+earthcraft = "earthcraft.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

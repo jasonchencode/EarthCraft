@@ -1,8 +1,11 @@
-# Virtual environments & Python caches
+# Virtual environments, packaging & Python caches
 .venv/
 venv/
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
 
 # Local prototype experiments (excluded from GitHub)
 prototype/
