@@ -4,7 +4,17 @@
 
 Defaults to **Queen's University campus (Kingston, Ontario)**, and works for **any coordinates on Earth** via `--lat` / `--lon` (using 1m NRCan LiDAR across Canada, with an automatic global Copernicus 30m DEM fallback worldwide).
 
-![EarthCraft Stage 2 Geospatial Analysis Dashboard](outputs/figures/queens_campus_stage2_dashboard.png)
+![EarthCraft — Queen's University Campus in Minecraft Java Edition](outputs/figures/mc_campus_overview.png)
+
+### From Real-World Geospatial Data to Playable 3D World
+
+| Grant Hall & Nixon Field (1m LiDAR Roofs & Clock Tower) | Street-Level View Up University Avenue (`1m = 1 block`) |
+| :---: | :---: |
+| ![Grant Hall and Nixon Field](outputs/figures/mc_grant_hall_nixon.png) | ![University Avenue Street Level](outputs/figures/mc_university_ave.png) |
+
+| Top-Down Minecraft World (North-Up) | Stage 2 Geospatial Analysis Dashboard (Sentinel-2 + 1m LiDAR + OSM) |
+| :---: | :---: |
+| ![Top-Down Minecraft Campus](outputs/figures/mc_topdown_map.png) | ![EarthCraft Stage 2 Geospatial Analysis Dashboard](outputs/figures/queens_campus_stage2_dashboard.png) |
 
 ---
 
@@ -12,8 +22,8 @@ Defaults to **Queen's University campus (Kingston, Ontario)**, and works for **a
 
 ### 1. Clone & Install
 ```bash
-git clone https://github.com/jasonchencode/Earthcraft.git
-cd Earthcraft
+git clone https://github.com/jasonchencode/EarthCraft.git
+cd EarthCraft
 
 python3 -m venv .venv
 source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
