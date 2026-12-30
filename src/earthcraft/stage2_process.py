@@ -95,21 +95,28 @@ def _fill_nans(arr: np.ndarray, fallback: float = 0.0) -> np.ndarray:
     return out
 
 
-def _smooth_inside_mask(values: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """Apply a lightweight 3x3 average inside a boolean mask to reduce 1px LiDAR noise."""
+def _median_filter_inside_mask(values: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Apply an edge-preserving 3x3 median filter strictly inside a boolean mask.
+
+    Unlike a 3x3 mean filter, median filtering removes isolated 1-pixel LiDAR spikes
+    (such as overhanging tree branches on roof edges) without blurring sharp building
+    corners or clock towers.
+    """
     out = values.copy()
-    padded_v = np.pad(values, 1, mode="edge")
-    padded_m = np.pad(mask.astype(np.float32), 1, mode="constant", constant_values=0.0)
-    acc_v = np.zeros_like(values, dtype=np.float32)
-    acc_w = np.zeros_like(values, dtype=np.float32)
+    if not mask.any():
+        return out
+    masked_vals = np.where(mask, values, np.nan).astype(np.float32)
+    padded = np.pad(masked_vals, 1, mode="constant", constant_values=np.nan)
+    h, w = values.shape
+    neighbors = np.empty((9, h, w), dtype=np.float32)
+    k = 0
     for dy in range(3):
         for dx in range(3):
-            sl_y = slice(dy, dy + values.shape[0])
-            sl_x = slice(dx, dx + values.shape[1])
-            acc_v += padded_v[sl_y, sl_x] * padded_m[sl_y, sl_x]
-            acc_w += padded_m[sl_y, sl_x]
-    valid = mask & (acc_w > 0)
-    out[valid] = acc_v[valid] / acc_w[valid]
+            neighbors[k] = padded[dy : dy + h, dx : dx + w]
+            k += 1
+    # Compute nanmedian only on pixels inside mask for speed
+    mask_cols = neighbors[:, mask]
+    out[mask] = np.nanmedian(mask_cols, axis=0)
     return out
 
 
@@ -476,16 +483,33 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     # Carve subtle lakebed depth under Lake Ontario water
     ground_y[water_mask] = cfg.mc_sea_level - 3
 
-    # Real LiDAR building heights (preserves Grant Hall tower & sloped roofs!), lightly smoothed
-    raw_bldg_h = np.where(buildings_mask, ndsm, 0.0)
-    smooth_bldg_h = _smooth_inside_mask(raw_bldg_h, buildings_mask)
+    # Real LiDAR building heights: edge-preserving 3x3 median filter on absolute roof elevation
+    # Filtering absolute DSM (not relative nDSM) preserves true horizontal roofs even on sloped hills!
+    raw_roof_elev = np.where(buildings_mask, dsm, 0.0)
+    clean_roof_elev = _median_filter_inside_mask(raw_roof_elev, buildings_mask)
+    clean_bldg_h = np.where(buildings_mask, np.maximum(0.0, clean_roof_elev - dtm), 0.0)
+
     # Where LiDAR height is unexpectedly low inside a building footprint, use OSM tag fallback
     effective_bldg_h = np.where(
         buildings_mask,
-        np.where(smooth_bldg_h >= 3.0, smooth_bldg_h, building_fallback_h),
+        np.where(clean_bldg_h >= 3.0, clean_bldg_h, building_fallback_h),
         0.0,
     )
-    structure_height = np.round(np.clip(effective_bldg_h * cfg.vertical_exaggeration, 0.0, 65.0)).astype(np.int16)
+    effective_bldg_h = np.clip(effective_bldg_h * cfg.vertical_exaggeration, 0.0, 65.0)
+    structure_height = np.round(effective_bldg_h).astype(np.int16)
+
+    # Keep sub-meter floating-point roof elevation in Minecraft Y coordinates for Stage 3 stairs/slabs
+    roof_top_y = np.where(
+        buildings_mask,
+        cfg.mc_sea_level + (dtm + (effective_bldg_h / max(cfg.vertical_exaggeration, 1e-6)) - water_level_m) * cfg.vertical_exaggeration,
+        0.0,
+    ).astype(np.float32)
+    # Ensure roof is at least 3 blocks above integer ground_y on every building pixel
+    roof_top_y = np.where(
+        buildings_mask,
+        np.maximum(roof_top_y, ground_y.astype(np.float32) + 3.0),
+        0.0,
+    ).astype(np.float32)
     # Also store tree height (in blocks) on CLASS_TREES pixels
     est_tree_m = ndsm if has_lidar_dsm else np.where(surface_class == CLASS_TREES, 6.0 + 6.0 * np.clip(ndvi - 0.5, 0.0, 0.4), 0.0)
     tree_height = np.where(
@@ -506,6 +530,7 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
         ground_y=ground_y,
         surface_class=surface_class,
         structure_height=structure_height,
+        roof_top_y=roof_top_y,
         tree_height=tree_height,
         building_style=building_style,
         building_id=building_id_grid,
