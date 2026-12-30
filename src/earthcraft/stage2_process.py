@@ -120,6 +120,137 @@ def _median_filter_inside_mask(values: np.ndarray, mask: np.ndarray) -> np.ndarr
     return out
 
 
+def _grade_road_surface(
+    dtm: np.ndarray,
+    road_mask: np.ndarray,
+    passes: int = 4,
+    radius: int = 2,
+) -> np.ndarray:
+    """Smooth high-frequency LiDAR bumps strictly along roads/walkways via iterated masked averaging.
+
+    Iterating a 5x5 uniform box filter 4 times approximates a Gaussian low-pass filter
+    along the road network: it preserves real hill grades (like University Avenue) while
+    eliminating jagged 1-block rounding ridges caused by curb or vehicle LiDAR artifacts.
+    """
+    out = dtm.astype(np.float32).copy()
+    if not road_mask.any():
+        return out
+    h, w = dtm.shape
+    mask_f = road_mask.astype(np.float32)
+    for _ in range(passes):
+        pv = np.pad(out * mask_f, radius, mode="constant", constant_values=0.0)
+        pm = np.pad(mask_f, radius, mode="constant", constant_values=0.0)
+        acc_v = np.zeros((h, w), dtype=np.float32)
+        acc_w = np.zeros((h, w), dtype=np.float32)
+        for dy in range(2 * radius + 1):
+            for dx in range(2 * radius + 1):
+                acc_v += pv[dy : dy + h, dx : dx + w]
+                acc_w += pm[dy : dy + h, dx : dx + w]
+        valid = road_mask & (acc_w > 0)
+        out[valid] = acc_v[valid] / acc_w[valid]
+    return out
+
+
+def _count_road_steps(ground_y: np.ndarray, road_mask: np.ndarray) -> int:
+    """Count adjacent road-to-road pixel pairs with an elevation jump (roughness metric)."""
+    horiz = road_mask[:, :-1] & road_mask[:, 1:] & (ground_y[:, :-1] != ground_y[:, 1:])
+    vert = road_mask[:-1, :] & road_mask[1:, :] & (ground_y[:-1, :] != ground_y[1:, :])
+    return int(horiz.sum() + vert.sum())
+
+
+def _extract_landmarks(
+    cfg: RegionConfig,
+    buildings_gdf: gpd.GeoDataFrame,
+    landuse_gdf: gpd.GeoDataFrame,
+    ground_y: np.ndarray,
+    roof_top_y: np.ndarray,
+    min_spacing_blocks: float = 32.0,
+    max_labels: int = 24,
+) -> list[dict[str, Any]]:
+    """Select well-spaced major OSM campus landmarks (buildings, fields, parks) for 3D labels."""
+    minx, miny, maxx, maxy = cfg.utm_bounds()
+    h, w = ground_y.shape
+    margin = 14
+    candidates: list[dict[str, Any]] = []
+
+    def _add_candidate(geom: Any, name: str, kind: str) -> None:
+        if geom is None or geom.is_empty:
+            return
+        pt = geom.representative_point()
+        mx = int(round((pt.x - minx) / cfg.resolution_m))
+        mz = int(round((maxy - pt.y) / cfg.resolution_m))
+        if not (margin <= mx < w - margin and margin <= mz < h - margin):
+            return
+        # Float label cleanly above the tallest point in a small patch around the landmark
+        y0, y1 = max(0, mz - 6), min(h, mz + 7)
+        x0, x1 = max(0, mx - 6), min(w, mx + 7)
+        if kind == "building":
+            top_y = float(np.maximum(ground_y[y0:y1, x0:x1], roof_top_y[y0:y1, x0:x1]).max())
+            bldg_h = max(4.0, top_y - float(ground_y[mz, mx]))
+            label_y = round(top_y + 8.0, 1)
+            prominence = float(geom.area) * bldg_h
+        else:
+            label_y = round(float(ground_y[mz, mx]) + 10.0, 1)
+            prominence = float(geom.area) * 4.0
+        candidates.append(
+            {
+                "name": name,
+                "kind": kind,
+                "x": mx + 0.5,
+                "y": label_y,
+                "z": mz + 0.5,
+                "prominence": prominence,
+            }
+        )
+
+    if not buildings_gdf.empty and "name" in buildings_gdf.columns:
+        for _, row in buildings_gdf.iterrows():
+            nm = str(row.get("name", "") or "").strip()
+            if not nm or "parking" in nm.lower() or "garage" in nm.lower():
+                continue
+            _add_candidate(row.geometry, nm, "building")
+
+    if not landuse_gdf.empty and "name" in landuse_gdf.columns:
+        for _, row in landuse_gdf.iterrows():
+            nm = str(row.get("name", "") or "").strip()
+            amenity = str(row.get("amenity", "") or "").lower()
+            if not nm or amenity == "parking" or "parking" in nm.lower() or "garage" in nm.lower():
+                continue
+            leisure = str(row.get("leisure", "") or "").lower()
+            kind = "field" if leisure in ("pitch", "stadium", "playground") else "park"
+            _add_candidate(row.geometry, nm, kind)
+
+    # Deduplicate by name (keep highest 3D prominence) and sort descending
+    best_by_name: dict[str, dict[str, Any]] = {}
+    for c in candidates:
+        prev = best_by_name.get(c["name"])
+        if prev is None or c["prominence"] > prev["prominence"]:
+            best_by_name[c["name"]] = c
+    ordered = sorted(best_by_name.values(), key=lambda c: c["prominence"], reverse=True)
+
+    # Greedy spatial de-cluttering so labels never overlap in mid-air
+    selected: list[dict[str, Any]] = []
+    min_dist_sq = min_spacing_blocks ** 2
+    for cand in ordered:
+        if len(selected) >= max_labels:
+            break
+        too_close = any(
+            (cand["x"] - s["x"]) ** 2 + (cand["z"] - s["z"]) ** 2 < min_dist_sq
+            for s in selected
+        )
+        if not too_close:
+            selected.append(
+                {
+                    "name": cand["name"],
+                    "kind": cand["kind"],
+                    "x": cand["x"],
+                    "y": cand["y"],
+                    "z": cand["z"],
+                }
+            )
+    return selected
+
+
 def _load_osm_layer(raw_dir: Path, filename: str, utm_crs: str) -> gpd.GeoDataFrame:
     path = raw_dir / filename
     if not path.exists():
@@ -476,11 +607,25 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     surface_class[buildings_mask] = CLASS_BUILDING
     surface_class[water_mask] = CLASS_WATER
 
-    # 5. Normalize elevations & structure heights to Minecraft block coordinates
-    print("  [Normalize] Mapping real-world meters to Minecraft Y-levels...")
-    ground_y = np.round(cfg.mc_sea_level + (dtm - water_level_m) * cfg.vertical_exaggeration).astype(np.int16)
+    # 5. Grade roads/walkways smoothly & normalize elevations to Minecraft block coordinates
+    print("  [Normalize] Grading road surfaces and mapping real-world meters to Minecraft Y-levels...")
+    road_grade_mask = (surface_class == CLASS_ROAD) | (surface_class == CLASS_WALKWAY)
+    raw_ground_y = np.round(cfg.mc_sea_level + (dtm - water_level_m) * cfg.vertical_exaggeration).astype(np.int16)
+    steps_before = _count_road_steps(raw_ground_y, road_grade_mask)
+
+    dtm_graded = _grade_road_surface(dtm, road_grade_mask, passes=4, radius=2)
+    ground_y = np.round(cfg.mc_sea_level + (dtm_graded - water_level_m) * cfg.vertical_exaggeration).astype(np.int16)
     ground_y = np.clip(ground_y, cfg.min_world_y + 12, cfg.max_world_y - 90)
-    # Carve subtle lakebed depth under Lake Ontario water
+    steps_after = _count_road_steps(ground_y, road_grade_mask)
+    road_drift_m = float(np.abs(dtm_graded[road_grade_mask] - dtm[road_grade_mask]).mean()) if road_grade_mask.any() else 0.0
+    if steps_before > 0:
+        pct_drop = 100.0 * (steps_before - steps_after) / steps_before
+        print(
+            f"  [Roads] Smoothed road/walkway grades: {steps_before:,} -> {steps_after:,} elevation steps "
+            f"({pct_drop:.1f}% reduction, mean drift {road_drift_m:.2f}m)"
+        )
+
+    # Carve subtle lakebed depth under water
     ground_y[water_mask] = cfg.mc_sea_level - 3
 
     # Real LiDAR building heights: edge-preserving 3x3 median filter on absolute roof elevation
@@ -523,6 +668,12 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     icon_path = DATA_PROCESSED_DIR / f"{cfg.slug}_icon.png"
     _save_world_icon(mc_shaded, icon_path)
 
+    # Extract de-cluttered OSM landmark labels for Stage 3 floating 3D text_display entities
+    landmarks = _extract_landmarks(cfg, buildings_gdf, landuse_gdf, ground_y, roof_top_y)
+    landmarks_path = DATA_PROCESSED_DIR / f"{cfg.slug}_landmarks.json"
+    landmarks_path.write_text(json.dumps(landmarks, indent=2))
+    print(f"  [Landmarks] Selected {len(landmarks)} non-overlapping campus labels -> {landmarks_path.name}")
+
     # 6. Save processed arrays & summary stats
     grid_path = DATA_PROCESSED_DIR / f"{cfg.slug}_grid.npz"
     np.savez_compressed(
@@ -556,6 +707,10 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
         "ground_y_range": [int(ground_y.min()), int(ground_y.max())],
         "max_building_height_blocks": int(structure_height.max()),
         "osm_building_count": int(len(buildings_gdf)),
+        "road_steps_before_grading": steps_before,
+        "road_steps_after_grading": steps_after,
+        "road_grading_mean_drift_m": round(road_drift_m, 3),
+        "landmark_label_count": len(landmarks),
         "class_distribution_pct": class_pct,
     }
     summary_path = DATA_PROCESSED_DIR / f"{cfg.slug}_summary.json"

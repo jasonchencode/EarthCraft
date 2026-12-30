@@ -17,12 +17,13 @@ import platform
 import shutil
 import struct
 import time
+import uuid
 import zlib
 from pathlib import Path
 from typing import Any
 
 import nbtlib
-from nbtlib.tag import Byte, Compound, Double, Float, Int, List, Long, LongArray, String
+from nbtlib.tag import Byte, Compound, Double, Float, Int, IntArray, List, Long, LongArray, String
 import numpy as np
 
 from .config import (
@@ -666,12 +667,92 @@ def _write_level_dat(
     nbtlib.File(level_root, gzipped=True).save(world_dir / "level.dat")
 
 
+def _build_text_display_nbt(landmark: dict[str, Any], slug: str, idx: int) -> Compound:
+    """Create a Minecraft Java 1.20.4+ `minecraft:text_display` entity for a floating landmark label."""
+    kind = landmark.get("kind", "building")
+    color = {"building": "gold", "field": "green", "park": "aqua"}.get(kind, "white")
+    text_json = json.dumps({"text": str(landmark["name"]), "color": color, "bold": True})
+    u = uuid.uuid5(uuid.NAMESPACE_DNS, f"earthcraft.{slug}.landmark.{idx}")
+    uuid_ints = list(struct.unpack(">4i", u.bytes))
+
+    return Compound(
+        {
+            "id": String("minecraft:text_display"),
+            "Pos": List[Double](
+                [Double(float(landmark["x"])), Double(float(landmark["y"])), Double(float(landmark["z"]))]
+            ),
+            "Motion": List[Double]([Double(0.0), Double(0.0), Double(0.0)]),
+            "Rotation": List[Float]([Float(0.0), Float(0.0)]),
+            "UUID": IntArray(uuid_ints),
+            "billboard": String("center"),
+            "text": String(text_json),
+            # 0xA0000000 as signed 32-bit int -> semi-transparent dark backdrop pill
+            "background": Int(-1610612736),
+            "shadow": Byte(1),
+            "see_through": Byte(0),
+            "alignment": String("center"),
+            "line_width": Int(240),
+            "view_range": Float(4.0),
+            "transformation": Compound(
+                {
+                    "left_rotation": List[Float]([Float(0.0), Float(0.0), Float(0.0), Float(1.0)]),
+                    "right_rotation": List[Float]([Float(0.0), Float(0.0), Float(0.0), Float(1.0)]),
+                    "translation": List[Float]([Float(0.0), Float(0.0), Float(0.0)]),
+                    "scale": List[Float]([Float(3.0), Float(3.0), Float(3.0)]),
+                }
+            ),
+        }
+    )
+
+
+def _write_entity_regions(
+    world_dir: Path,
+    cfg: RegionConfig,
+    landmarks: list[dict[str, Any]],
+) -> int:
+    """Write floating `text_display` entities into Minecraft's `entities/r.x.z.mca` region files."""
+    if not landmarks:
+        return 0
+
+    entities_dir = world_dir / "entities"
+    entities_dir.mkdir(parents=True, exist_ok=True)
+
+    # Group entities by their containing 16x16 chunk (cx, cz)
+    by_chunk: dict[tuple[int, int], list[Compound]] = {}
+    for idx, lm in enumerate(landmarks):
+        cx = int(math.floor(float(lm["x"]))) >> 4
+        cz = int(math.floor(float(lm["z"]))) >> 4
+        by_chunk.setdefault((cx, cz), []).append(_build_text_display_nbt(lm, cfg.slug, idx))
+
+    # Serialize each entity chunk and group by 32x32 Anvil region (rx, rz)
+    regions: dict[tuple[int, int], dict[tuple[int, int], bytes]] = {}
+    for (cx, cz), ent_list in by_chunk.items():
+        chunk_root = Compound(
+            {
+                "DataVersion": Int(MC_DATA_VERSION),
+                "Position": IntArray([cx, cz]),
+                "Entities": List[Compound](ent_list),
+            }
+        )
+        bio = io.BytesIO()
+        nbtlib.File(chunk_root).write(bio)
+        rx, rz = cx >> 5, cz >> 5
+        regions.setdefault((rx, rz), {})[(cx & 31, cz & 31)] = bio.getvalue()
+
+    for (rx, rz), payloads in regions.items():
+        _write_region_file(entities_dir / f"r.{rx}.{rz}.mca", payloads)
+
+    print(f"  [Labels] Wrote {len(landmarks)} floating text_display labels into entities/ ({len(regions)} region file(s))")
+    return len(landmarks)
+
+
 def export_java_world(
     cfg: RegionConfig,
     voxels: np.ndarray,
     y_origin: int,
     ground_y: np.ndarray,
     structure_height: np.ndarray,
+    landmarks: list[dict[str, Any]] | None = None,
 ) -> Path:
     """Export the 3D voxel campus as a ready-to-play Minecraft Java Edition world folder."""
     world_dir = MINECRAFT_OUT_DIR / f"EarthCraft_{cfg.slug}"
@@ -709,6 +790,10 @@ def export_java_world(
     icon_src = DATA_PROCESSED_DIR / f"{cfg.slug}_icon.png"
     if icon_src.exists():
         shutil.copy2(icon_src, world_dir / "icon.png")
+
+    # Write floating OSM landmark text_display entities into entities/r.x.z.mca
+    if landmarks:
+        _write_entity_regions(world_dir, cfg, landmarks)
 
     print(f"  [Java World] Saved {len(regions)} region file(s) + level.dat + icon.png -> {world_dir}")
     return world_dir
@@ -758,7 +843,12 @@ def _emit_rle_fill_commands(
     return cmds
 
 
-def export_datapack(cfg: RegionConfig, voxels: np.ndarray, y_origin: int) -> Path:
+def export_datapack(
+    cfg: RegionConfig,
+    voxels: np.ndarray,
+    y_origin: int,
+    landmarks: list[dict[str, Any]] | None = None,
+) -> Path:
     """Export a loadable Minecraft Java datapack compatible with 1.20.4 through 1.21+ / 26.x."""
     dp_dir = MINECRAFT_OUT_DIR / f"earthcraft_{cfg.slug}_datapack"
     if dp_dir.exists():
@@ -817,10 +907,27 @@ def export_datapack(cfg: RegionConfig, voxels: np.ndarray, y_origin: int) -> Pat
             + "\n",
         )
 
+    # 3. Landmark labels function via /summon minecraft:text_display
+    if landmarks:
+        label_cmds = [f"# EarthCraft floating landmark labels ({len(landmarks)} entities)"]
+        for lm in landmarks:
+            kind = lm.get("kind", "building")
+            color = {"building": "gold", "field": "green", "park": "aqua"}.get(kind, "white")
+            safe_name = str(lm["name"]).replace("\\", "\\\\").replace('"', '\\"').replace("'", "\\'")
+            text_snbt = f'{{"text":"{safe_name}","color":"{color}","bold":true}}'
+            label_cmds.append(
+                f"summon minecraft:text_display ~{lm['x']} {lm['y']} ~{lm['z']} "
+                f"{{billboard:\"center\",background:-1610612736,shadow:1b,view_range:4.0f,"
+                f"transformation:{{left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f],"
+                f"translation:[0f,0f,0f],scale:[3f,3f,3f]}},text:'{text_snbt}'}}"
+            )
+        _write_fn("spawn_labels.mcfunction", "\n".join(label_cmds) + "\n")
+
     master_lines = [
         f"# EarthCraft Full Builder ({w}x{h}, {total_cmds} RLE commands across {len(slice_names)} slices)",
         "# Tip: run `/gamerule maxCommandChainLength 2000000` first, or invoke individual slices:",
         *[f"function earthcraft:{sname}" for sname in slice_names],
+        *(["function earthcraft:spawn_labels"] if landmarks else []),
     ]
     _write_fn("build_all.mcfunction", "\n".join(master_lines) + "\n")
 
@@ -890,12 +997,17 @@ def run_stage3(
     tree_height = data["tree_height"]
     building_style = data["building_style"]
 
+    landmarks: list[dict[str, Any]] = []
+    landmarks_path = DATA_PROCESSED_DIR / f"{cfg.slug}_landmarks.json"
+    if landmarks_path.exists():
+        landmarks = json.loads(landmarks_path.read_text())
+
     voxels, y_origin = _build_voxel_volume(
         cfg, ground_y, surface_class, structure_height, tree_height, building_style, roof_top_y=roof_top_y
     )
 
-    world_dir = export_java_world(cfg, voxels, y_origin, ground_y, structure_height)
-    datapack_dir = export_datapack(cfg, voxels, y_origin)
+    world_dir = export_java_world(cfg, voxels, y_origin, ground_y, structure_height, landmarks=landmarks)
+    datapack_dir = export_datapack(cfg, voxels, y_origin, landmarks=landmarks)
 
     installed_dir: Path | None = None
     if install_mc:
