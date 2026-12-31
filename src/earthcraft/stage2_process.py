@@ -158,6 +158,96 @@ def _count_road_steps(ground_y: np.ndarray, road_mask: np.ndarray) -> int:
     return int(horiz.sum() + vert.sum())
 
 
+def _detect_crosswalks_and_orientation(
+    roads_mask: np.ndarray,
+    walkways_mask: np.ndarray,
+    buildings_mask: np.ndarray,
+    water_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Detect road/walkway intersections (crosswalks) and local road orientation.
+
+    Returns:
+        crosswalk_mask: bool array where a footpath crosses a road surface.
+        road_is_ns: bool array, True where the road runs predominantly North-South
+            (so zebra stripes alternate across X, parallel to traffic).
+    """
+    crosswalk_mask = roads_mask & walkways_mask & ~buildings_mask & ~water_mask
+    h, w = roads_mask.shape
+    road_is_ns = np.zeros((h, w), dtype=bool)
+    if not crosswalk_mask.any():
+        return crosswalk_mask, road_is_ns
+
+    # Compare 9-pixel vertical vs horizontal road span to infer local street direction
+    r_f = roads_mask.astype(np.int16)
+    pad = 4
+    pr = np.pad(r_f, pad, mode="constant", constant_values=0)
+    vert_span = np.zeros((h, w), dtype=np.int16)
+    horiz_span = np.zeros((h, w), dtype=np.int16)
+    for k in range(2 * pad + 1):
+        vert_span += pr[k : k + h, pad : pad + w]
+        horiz_span += pr[pad : pad + h, k : k + w]
+    road_is_ns = vert_span >= horiz_span
+    return crosswalk_mask, road_is_ns
+
+
+def _detect_building_entrances(
+    buildings_mask: np.ndarray,
+    walkways_mask: np.ndarray,
+    structure_height: np.ndarray,
+    min_spacing_blocks: float = 10.0,
+) -> list[dict[str, Any]]:
+    """Find real campus building entrances where footpaths meet exterior walls.
+
+    Returns a spatially thinned list of dicts: {x, z, facing} where `facing` is
+    the cardinal direction pointing outward from the building toward the walkway.
+    """
+    h, w = buildings_mask.shape
+    if not buildings_mask.any() or not walkways_mask.any():
+        return []
+
+    pb = np.pad(buildings_mask, 1, mode="constant", constant_values=False)
+    is_exterior = buildings_mask & ~(
+        pb[:-2, 1:-1] & pb[2:, 1:-1] & pb[1:-1, :-2] & pb[1:-1, 2:]
+    )
+    pw = np.pad(walkways_mask, 1, mode="constant", constant_values=False)
+    # Cardinal neighbors that are walkways (order: N=-Z, S=+Z, E=+X, W=-X)
+    touch_n = is_exterior & (structure_height >= 4) & pw[:-2, 1:-1]
+    touch_s = is_exterior & (structure_height >= 4) & pw[2:, 1:-1]
+    touch_e = is_exterior & (structure_height >= 4) & pw[1:-1, 2:]
+    touch_w = is_exterior & (structure_height >= 4) & pw[1:-1, :-2]
+    any_touch = touch_n | touch_s | touch_e | touch_w
+
+    zs, xs = np.nonzero(any_touch)
+    if len(zs) == 0:
+        return []
+
+    # Prefer wall pixels with the most neighboring walkway pixels (center of footpath approach)
+    pw_int = pw.astype(np.int16)
+    w_score = (
+        pw_int[:-2, :-2] + pw_int[:-2, 1:-1] + pw_int[:-2, 2:]
+        + pw_int[1:-1, :-2] + pw_int[1:-1, 2:]
+        + pw_int[2:, :-2] + pw_int[2:, 1:-1] + pw_int[2:, 2:]
+    )
+    order = np.argsort(-w_score[zs, xs], kind="stable")
+
+    selected: list[dict[str, Any]] = []
+    min_dist_sq = min_spacing_blocks ** 2
+    for idx in order:
+        z, x = int(zs[idx]), int(xs[idx])
+        if any((x - e["x"]) ** 2 + (z - e["z"]) ** 2 < min_dist_sq for e in selected):
+            continue
+        if touch_n[z, x]:
+            facing = "north"
+        elif touch_s[z, x]:
+            facing = "south"
+        elif touch_e[z, x]:
+            facing = "east"
+        else:
+            facing = "west"
+        selected.append({"x": x, "z": z, "facing": facing})
+    return selected
+
+
 def _extract_landmarks(
     cfg: RegionConfig,
     buildings_gdf: gpd.GeoDataFrame,
@@ -598,6 +688,11 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     else:
         tree_mask = (ndvi >= 0.55) & ~buildings_mask & ~roads_mask & ~sports_mask
     surface_class[tree_mask] = CLASS_TREES
+    # Detect street-level crosswalk intersections before roads_mask overwrites walkways_mask
+    crosswalk_mask, road_is_ns = _detect_crosswalks_and_orientation(
+        roads_mask, walkways_mask, buildings_mask, water_mask
+    )
+
     # Explicit campus features layered by priority
     # Surface parking only where satellite NDVI confirms impervious surface (avoids underground garages!)
     surface_class[parking_mask & (ndvi < 0.30)] = CLASS_ROAD
@@ -668,6 +763,15 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     icon_path = DATA_PROCESSED_DIR / f"{cfg.slug}_icon.png"
     _save_world_icon(mc_shaded, icon_path)
 
+    # Detect real building entrances where campus walkways meet exterior walls
+    entrances = _detect_building_entrances(buildings_mask, walkways_mask, structure_height)
+    entrances_path = DATA_PROCESSED_DIR / f"{cfg.slug}_entrances.json"
+    entrances_path.write_text(json.dumps(entrances, indent=2))
+    print(
+        f"  [Street Details] Detected {int(crosswalk_mask.sum()):,} crosswalk pixels and "
+        f"{len(entrances)} walkway-to-building entrances"
+    )
+
     # Extract de-cluttered OSM landmark labels for Stage 3 floating 3D text_display entities
     landmarks = _extract_landmarks(cfg, buildings_gdf, landuse_gdf, ground_y, roof_top_y)
     landmarks_path = DATA_PROCESSED_DIR / f"{cfg.slug}_landmarks.json"
@@ -685,6 +789,8 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
         tree_height=tree_height,
         building_style=building_style,
         building_id=building_id_grid,
+        crosswalk_mask=crosswalk_mask,
+        road_is_ns=road_is_ns,
         dtm=dtm.astype(np.float32),
         ndsm=ndsm.astype(np.float32),
         ndvi=ndvi.astype(np.float32),
@@ -710,6 +816,8 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
         "road_steps_before_grading": steps_before,
         "road_steps_after_grading": steps_after,
         "road_grading_mean_drift_m": round(road_drift_m, 3),
+        "crosswalk_pixels": int(crosswalk_mask.sum()),
+        "building_entrance_count": len(entrances),
         "landmark_label_count": len(landmarks),
         "class_distribution_pct": class_pct,
     }

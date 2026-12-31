@@ -83,6 +83,20 @@ BLOCK_TABLE: list[tuple[str, dict[str, str] | None]] = [
     ("minecraft:polished_andesite_stairs", {"facing": "south", "half": "bottom", "waterlogged": "false"}),      # 30
     ("minecraft:polished_andesite_stairs", {"facing": "east", "half": "bottom", "waterlogged": "false"}),       # 31
     ("minecraft:polished_andesite_stairs", {"facing": "west", "half": "bottom", "waterlogged": "false"}),       # 32
+    # Street-level campus details: crosswalks, streetlights, and building entrances
+    ("minecraft:white_concrete", None),                                                                         # 33 (crosswalk stripes)
+    ("minecraft:ochre_froglight", {"axis": "y"}),                                                               # 34 (warm doorway transom)
+    ("minecraft:stone_brick_wall", None),                                                                       # 35 (lamp post base)
+    ("minecraft:iron_bars", None),                                                                              # 36 (lamp post pole)
+    ("minecraft:lantern", {"hanging": "false", "waterlogged": "false"}),                                        # 37 (street lamp lantern)
+    ("minecraft:dark_oak_door", {"facing": "north", "half": "lower", "hinge": "left", "open": "false", "powered": "false"}),  # 38
+    ("minecraft:dark_oak_door", {"facing": "north", "half": "upper", "hinge": "left", "open": "false", "powered": "false"}),  # 39
+    ("minecraft:dark_oak_door", {"facing": "south", "half": "lower", "hinge": "left", "open": "false", "powered": "false"}),  # 40
+    ("minecraft:dark_oak_door", {"facing": "south", "half": "upper", "hinge": "left", "open": "false", "powered": "false"}),  # 41
+    ("minecraft:dark_oak_door", {"facing": "east", "half": "lower", "hinge": "left", "open": "false", "powered": "false"}),   # 42
+    ("minecraft:dark_oak_door", {"facing": "east", "half": "upper", "hinge": "left", "open": "false", "powered": "false"}),   # 43
+    ("minecraft:dark_oak_door", {"facing": "west", "half": "lower", "hinge": "left", "open": "false", "powered": "false"}),   # 44
+    ("minecraft:dark_oak_door", {"facing": "west", "half": "upper", "hinge": "left", "open": "false", "powered": "false"}),   # 45
 ]
 
 B_AIR = 0
@@ -118,6 +132,19 @@ B_ROOF_LIGHT_STAIR_N = 29
 B_ROOF_LIGHT_STAIR_S = 30
 B_ROOF_LIGHT_STAIR_E = 31
 B_ROOF_LIGHT_STAIR_W = 32
+B_CROSSWALK = 33
+B_TRANSOM_LIGHT = 34
+B_LAMP_BASE = 35
+B_LAMP_POLE = 36
+B_LANTERN = 37
+B_DOOR_N_LO = 38
+B_DOOR_N_HI = 39
+B_DOOR_S_LO = 40
+B_DOOR_S_HI = 41
+B_DOOR_E_LO = 42
+B_DOOR_E_HI = 43
+B_DOOR_W_LO = 44
+B_DOOR_W_HI = 45
 
 
 def _block_nbt(block_id: int) -> Compound:
@@ -177,6 +204,121 @@ def _masked_gradient_2d(values: np.ndarray, mask: np.ndarray) -> tuple[np.ndarra
     return grad_z, grad_x
 
 
+def _dilate4(mask: np.ndarray) -> np.ndarray:
+    """Return boolean mask of pixels that have at least one 4-connected True neighbor."""
+    p = np.pad(mask, 1, mode="constant", constant_values=False)
+    return p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+
+
+def _place_building_entrances(
+    voxels: np.ndarray,
+    gy_idx: np.ndarray,
+    b_mask: np.ndarray,
+    b_top: np.ndarray,
+    entrances: list[dict[str, Any]],
+) -> int:
+    """Carve real 2-block dark-oak doors + warm transom lights where walkways meet building walls."""
+    if not entrances:
+        return 0
+    y_size, h, w = voxels.shape
+    # Door `facing` points INWARD so the closed door leaf sits flush on the exterior facade
+    facing_map = {
+        "north": (B_DOOR_S_LO, B_DOOR_S_HI, 1, 0),   # walkway is North (-Z) -> step South (+Z) into building
+        "south": (B_DOOR_N_LO, B_DOOR_N_HI, -1, 0),  # walkway is South (+Z) -> step North (-Z) into building
+        "east": (B_DOOR_W_LO, B_DOOR_W_HI, 0, -1),   # walkway is East (+X)  -> step West (-X) into building
+        "west": (B_DOOR_E_LO, B_DOOR_E_HI, 0, 1),    # walkway is West (-X)  -> step East (+X) into building
+    }
+    placed = 0
+    for ent in entrances:
+        x, z = int(ent["x"]), int(ent["z"])
+        if not (0 <= z < h and 0 <= x < w) or not b_mask[z, x]:
+            continue
+        gy = int(gy_idx[z, x])
+        top = int(b_top[z, x])
+        if gy + 3 >= y_size or top < gy + 3:
+            continue
+        lo_id, hi_id, dz_in, dx_in = facing_map.get(ent.get("facing", "south"), facing_map["south"])
+
+        # Place stone threshold, lower+upper door halves, and warm transom block above doorway
+        voxels[gy, z, x] = B_WALKWAY
+        voxels[gy + 1, z, x] = lo_id
+        voxels[gy + 2, z, x] = hi_id
+        if gy + 3 < top:
+            voxels[gy + 3, z, x] = B_TRANSOM_LIGHT
+
+        # Carve a 1-block interior doorway pocket so doors can actually be opened in-game
+        iz, ix = z + dz_in, x + dx_in
+        if 0 <= iz < h and 0 <= ix < w and b_mask[iz, ix] and int(b_top[iz, ix]) >= gy + 3:
+            voxels[gy, iz, ix] = B_PLAZA
+            voxels[gy + 1, iz, ix] = B_AIR
+            voxels[gy + 2, iz, ix] = B_AIR
+        placed += 1
+    return placed
+
+
+def _place_streetlights(
+    voxels: np.ndarray,
+    gy_idx: np.ndarray,
+    surface_class: np.ndarray,
+    road_spacing: float = 18.0,
+    walkway_spacing: float = 24.0,
+) -> int:
+    """Place spaced stone/iron-bar lantern streetlights along road curbs and campus paths."""
+    y_size, h, w = voxels.shape
+    road_m = surface_class == CLASS_ROAD
+    walk_m = surface_class == CLASS_WALKWAY
+    blocked = (
+        (surface_class == CLASS_BUILDING)
+        | (surface_class == CLASS_SPORTS_FIELD)
+        | (surface_class == CLASS_WATER)
+    )
+    # Keep lamp posts at least 2 blocks clear of buildings, fields, and water
+    near_blocked = blocked | _dilate4(blocked) | _dilate4(_dilate4(blocked))
+    adj_road = _dilate4(road_m)
+    adj_walk = _dilate4(walk_m)
+
+    verge_road = (
+        ((surface_class == CLASS_GRASS) | (surface_class == CLASS_BARE) | walk_m)
+        & adj_road
+        & ~road_m
+        & ~near_blocked
+    )
+    verge_walk = (
+        ((surface_class == CLASS_GRASS) | (surface_class == CLASS_BARE))
+        & adj_walk
+        & ~adj_road
+        & ~road_m
+        & ~near_blocked
+    )
+
+    placed_coords: list[tuple[int, int]] = []
+
+    def _try_place_group(candidate_mask: np.ndarray, min_dist: float) -> None:
+        zs, xs = np.nonzero(candidate_mask)
+        min_d2 = min_dist ** 2
+        for z, x in zip(zs, xs):
+            zi, xi = int(z), int(x)
+            if zi < 2 or zi >= h - 2 or xi < 2 or xi >= w - 2:
+                continue
+            gy = int(gy_idx[zi, xi])
+            if gy + 4 >= y_size:
+                continue
+            # Ensure vertical column above curb is completely clear (no tree branches or overhangs)
+            if (voxels[gy + 1 : gy + 5, zi, xi] != B_AIR).any():
+                continue
+            if any((xi - px) ** 2 + (zi - pz) ** 2 < min_d2 for px, pz in placed_coords):
+                continue
+            voxels[gy + 1, zi, xi] = B_LAMP_BASE
+            voxels[gy + 2, zi, xi] = B_LAMP_POLE
+            voxels[gy + 3, zi, xi] = B_LAMP_POLE
+            voxels[gy + 4, zi, xi] = B_LANTERN
+            placed_coords.append((xi, zi))
+
+    _try_place_group(verge_road, road_spacing)
+    _try_place_group(verge_walk, walkway_spacing)
+    return len(placed_coords)
+
+
 def _build_voxel_volume(
     cfg: RegionConfig,
     ground_y: np.ndarray,
@@ -185,6 +327,9 @@ def _build_voxel_volume(
     tree_height: np.ndarray,
     building_style: np.ndarray,
     roof_top_y: np.ndarray | None = None,
+    crosswalk_mask: np.ndarray | None = None,
+    road_is_ns: np.ndarray | None = None,
+    entrances: list[dict[str, Any]] | None = None,
 ) -> tuple[np.ndarray, int]:
     """Build a 3D uint8 voxel array indexed [y_idx, z, x] representing the campus diorama.
 
@@ -228,6 +373,14 @@ def _build_voxel_volume(
     surf_block[field_mask] = np.where(((xx // 4) % 2) == 0, B_FIELD_A, B_FIELD_B)[field_mask]
     # Building foundation
     surf_block[surface_class == CLASS_BUILDING] = B_WALKWAY
+    # Zebra crosswalks where campus walkways cross roads (stripes aligned with traffic direction)
+    if crosswalk_mask is not None and crosswalk_mask.any():
+        cw_active = crosswalk_mask & (surface_class == CLASS_ROAD)
+        ns = road_is_ns if road_is_ns is not None else np.ones((h, w), dtype=bool)
+        stripe_bar = np.where(ns, (xx % 2) == 0, (zz % 2) == 0)
+        white_stripes = cw_active & stripe_bar
+        surf_block[white_stripes] = B_CROSSWALK
+        print(f"  [Crosswalks] Painted {int(white_stripes.sum()):,} zebra stripe blocks across road/walkway intersections")
 
     voxels[gy_idx, zz, xx] = surf_block
 
@@ -334,6 +487,11 @@ def _build_voxel_volume(
                 f"{int(use_slab.sum()):,} sub-meter half-slabs"
             )
 
+        # Carve real building entrances where campus footpaths meet exterior walls
+        if entrances:
+            n_doors = _place_building_entrances(voxels, gy_idx, b_mask, b_top, entrances)
+            print(f"  [Entrances] Carved {n_doors} dark-oak doorways with warm transom lights")
+
     # 5. Place procedural trees on CLASS_TREES using grid-spaced local height maxima
     t_mask = (surface_class == CLASS_TREES) & (tree_height >= 4)
     if t_mask.any():
@@ -379,6 +537,11 @@ def _build_voxel_volume(
                                 voxels[cy, lz, lx] = leaf_id
                 tree_count += 1
         print(f"  [Trees] Placed {tree_count} LiDAR-scaled campus trees")
+
+    # 6. Place spaced stone/iron-bar lantern streetlights along road curbs & campus paths
+    n_lamps = _place_streetlights(voxels, gy_idx, surface_class)
+    if n_lamps:
+        print(f"  [Streetlights] Placed {n_lamps} lantern lamp posts along roads & pathways")
 
     return voxels, y_origin
 
@@ -994,6 +1157,8 @@ def run_stage3(
     surface_class = data["surface_class"]
     structure_height = data["structure_height"]
     roof_top_y = data["roof_top_y"] if "roof_top_y" in data else None
+    crosswalk_mask = data["crosswalk_mask"] if "crosswalk_mask" in data else None
+    road_is_ns = data["road_is_ns"] if "road_is_ns" in data else None
     tree_height = data["tree_height"]
     building_style = data["building_style"]
 
@@ -1002,8 +1167,22 @@ def run_stage3(
     if landmarks_path.exists():
         landmarks = json.loads(landmarks_path.read_text())
 
+    entrances: list[dict[str, Any]] = []
+    entrances_path = DATA_PROCESSED_DIR / f"{cfg.slug}_entrances.json"
+    if entrances_path.exists():
+        entrances = json.loads(entrances_path.read_text())
+
     voxels, y_origin = _build_voxel_volume(
-        cfg, ground_y, surface_class, structure_height, tree_height, building_style, roof_top_y=roof_top_y
+        cfg,
+        ground_y,
+        surface_class,
+        structure_height,
+        tree_height,
+        building_style,
+        roof_top_y=roof_top_y,
+        crosswalk_mask=crosswalk_mask,
+        road_is_ns=road_is_ns,
+        entrances=entrances,
     )
 
     world_dir = export_java_world(cfg, voxels, y_origin, ground_y, structure_height, landmarks=landmarks)
