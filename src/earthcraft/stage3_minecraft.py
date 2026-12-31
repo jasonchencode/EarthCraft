@@ -97,6 +97,19 @@ BLOCK_TABLE: list[tuple[str, dict[str, str] | None]] = [
     ("minecraft:dark_oak_door", {"facing": "east", "half": "upper", "hinge": "left", "open": "false", "powered": "false"}),   # 43
     ("minecraft:dark_oak_door", {"facing": "west", "half": "lower", "hinge": "left", "open": "false", "powered": "false"}),   # 44
     ("minecraft:dark_oak_door", {"facing": "west", "half": "upper", "hinge": "left", "open": "false", "powered": "false"}),   # 45
+    # Expanded architectural wall & roof palettes (Feature #2)
+    ("minecraft:terracotta", None),                                                                             # 46 (warm brownstone wall)
+    ("minecraft:brick_slab", {"type": "bottom", "waterlogged": "false"}),                                       # 47
+    ("minecraft:brick_stairs", {"facing": "north", "half": "bottom", "waterlogged": "false"}),                  # 48
+    ("minecraft:brick_stairs", {"facing": "south", "half": "bottom", "waterlogged": "false"}),                  # 49
+    ("minecraft:brick_stairs", {"facing": "east", "half": "bottom", "waterlogged": "false"}),                   # 50
+    ("minecraft:brick_stairs", {"facing": "west", "half": "bottom", "waterlogged": "false"}),                   # 51
+    ("minecraft:oxidized_copper", None),                                                                        # 52 (heritage copper roof)
+    ("minecraft:oxidized_cut_copper_slab", {"type": "bottom", "waterlogged": "false"}),                         # 53
+    ("minecraft:oxidized_cut_copper_stairs", {"facing": "north", "half": "bottom", "waterlogged": "false"}),    # 54
+    ("minecraft:oxidized_cut_copper_stairs", {"facing": "south", "half": "bottom", "waterlogged": "false"}),    # 55
+    ("minecraft:oxidized_cut_copper_stairs", {"facing": "east", "half": "bottom", "waterlogged": "false"}),     # 56
+    ("minecraft:oxidized_cut_copper_stairs", {"facing": "west", "half": "bottom", "waterlogged": "false"}),     # 57
 ]
 
 B_AIR = 0
@@ -145,6 +158,40 @@ B_DOOR_E_LO = 42
 B_DOOR_E_HI = 43
 B_DOOR_W_LO = 44
 B_DOOR_W_HI = 45
+B_TERRACOTTA = 46
+B_ROOF_RED_SLAB = 47
+B_ROOF_RED_STAIR_N = 48
+B_ROOF_RED_STAIR_S = 49
+B_ROOF_RED_STAIR_E = 50
+B_ROOF_RED_STAIR_W = 51
+B_ROOF_COPPER = 52
+B_ROOF_COPPER_SLAB = 53
+B_ROOF_COPPER_STAIR_N = 54
+B_ROOF_COPPER_STAIR_S = 55
+B_ROOF_COPPER_STAIR_E = 56
+B_ROOF_COPPER_STAIR_W = 57
+
+# Lookup tables indexed by Stage 2 wall style (0..5) and roof style (0..3)
+WALL_STYLE_LUT = np.array(
+    [B_LIMESTONE, B_BRICK, B_MODERN, B_TERRACOTTA, B_WALKWAY, B_CROSSWALK], dtype=np.uint8
+)
+WIN_STYLE_LUT = np.array(
+    [B_WINDOW_BLUE, B_WINDOW_CLEAR, B_WINDOW_BLUE, B_WINDOW_CLEAR, B_WINDOW_BLUE, B_WINDOW_BLUE], dtype=np.uint8
+)
+ROOF_FULL_LUT = np.array([B_ROOF_DARK, B_ROOF_LIGHT, B_BRICK, B_ROOF_COPPER], dtype=np.uint8)
+ROOF_SLAB_LUT = np.array([B_ROOF_DARK_SLAB, B_ROOF_LIGHT_SLAB, B_ROOF_RED_SLAB, B_ROOF_COPPER_SLAB], dtype=np.uint8)
+ROOF_STAIR_N_LUT = np.array(
+    [B_ROOF_DARK_STAIR_N, B_ROOF_LIGHT_STAIR_N, B_ROOF_RED_STAIR_N, B_ROOF_COPPER_STAIR_N], dtype=np.uint8
+)
+ROOF_STAIR_S_LUT = np.array(
+    [B_ROOF_DARK_STAIR_S, B_ROOF_LIGHT_STAIR_S, B_ROOF_RED_STAIR_S, B_ROOF_COPPER_STAIR_S], dtype=np.uint8
+)
+ROOF_STAIR_E_LUT = np.array(
+    [B_ROOF_DARK_STAIR_E, B_ROOF_LIGHT_STAIR_E, B_ROOF_RED_STAIR_E, B_ROOF_COPPER_STAIR_E], dtype=np.uint8
+)
+ROOF_STAIR_W_LUT = np.array(
+    [B_ROOF_DARK_STAIR_W, B_ROOF_LIGHT_STAIR_W, B_ROOF_RED_STAIR_W, B_ROOF_COPPER_STAIR_W], dtype=np.uint8
+)
 
 
 def _block_nbt(block_id: int) -> Compound:
@@ -330,6 +377,8 @@ def _build_voxel_volume(
     crosswalk_mask: np.ndarray | None = None,
     road_is_ns: np.ndarray | None = None,
     entrances: list[dict[str, Any]] | None = None,
+    roof_style: np.ndarray | None = None,
+    building_min_height: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int]:
     """Build a 3D uint8 voxel array indexed [y_idx, z, x] representing the campus diorama.
 
@@ -390,18 +439,24 @@ def _build_voxel_volume(
         water_fill = water_cols[None, :, :] & (y_coords > gy_idx[None, :, :]) & (y_coords <= sea_idx)
         voxels[water_fill] = B_WATER
 
-    # 4. Extrude Queen's buildings with real LiDAR heights, exterior windows, and sloped stair/slab roofs
-    b_mask = (surface_class == CLASS_BUILDING) & (structure_height > 0)
+    # 4. Extrude buildings & multi-part skybridges/overhangs with color-matched palettes and sloped roofs
+    min_h = (
+        building_min_height.astype(np.int32)
+        if building_min_height is not None
+        else np.zeros((h, w), dtype=np.int32)
+    )
+    b_mask = (structure_height > 0) & ((surface_class == CLASS_BUILDING) | (min_h > 0))
     if b_mask.any():
         if roof_top_y is None:
             roof_f = (ground_y.astype(np.float32) + structure_height.astype(np.float32))
         else:
             roof_f = roof_top_y.astype(np.float32)
 
-        # Split continuous LiDAR roof elevation into watertight integer base + sub-meter fraction
+        # Base extrusion level: ground for normal buildings, gy + min_h for elevated skybridges/overhangs
+        b_base = gy_idx + np.maximum(0, min_h)
         roof_base_world = np.floor(roof_f).astype(np.int32)
         roof_frac = roof_f - roof_base_world.astype(np.float32)
-        b_top = np.clip(roof_base_world - y_origin, gy_idx + 2, y_size - 2)
+        b_top = np.clip(roof_base_world - y_origin, b_base + 2, y_size - 2)
 
         # Detect exterior facade pixels (4-neighbor is not a building)
         padded_b = np.pad(b_mask, 1, mode="constant", constant_values=False)
@@ -409,28 +464,30 @@ def _build_voxel_volume(
             padded_b[:-2, 1:-1] & padded_b[2:, 1:-1] & padded_b[1:-1, :-2] & padded_b[1:-1, 2:]
         )
 
-        wall_block_map = np.where(
-            building_style == 0,
-            B_LIMESTONE,
-            np.where(building_style == 1, B_BRICK, B_MODERN),
-        ).astype(np.uint8)
-        roof_block_map = np.where(building_style == 2, B_ROOF_LIGHT, B_ROOF_DARK).astype(np.uint8)
-        win_block_map = np.where(building_style == 1, B_WINDOW_CLEAR, B_WINDOW_BLUE).astype(np.uint8)
+        w_idx = np.clip(building_style, 0, len(WALL_STYLE_LUT) - 1)
+        if roof_style is not None:
+            r_idx = np.clip(roof_style, 0, len(ROOF_FULL_LUT) - 1)
+        else:
+            r_idx = np.where(building_style == 2, 1, 0)
+
+        wall_block_map = WALL_STYLE_LUT[w_idx]
+        win_block_map = WIN_STYLE_LUT[w_idx]
+        roof_block_map = ROOF_FULL_LUT[r_idx]
 
         # Fill building walls, exterior window grids, and watertight roof deck at b_top
-        min_by = int(gy_idx[b_mask].min()) + 1
+        min_by = int(b_base[b_mask].min()) + 1
         max_by = int(b_top[b_mask].max())
         horiz_win_pattern = ((xx + zz) % 2) == 0
 
         for yi in range(min_by, max_by + 1):
-            active = b_mask & (yi > gy_idx) & (yi <= b_top)
+            active = b_mask & (yi > b_base) & (yi <= b_top)
             if not active.any():
                 continue
             is_roof = active & (yi == b_top)
             is_wall = active & ~is_roof
 
-            # Place windows on exterior walls below the roof deck
-            rel_h = yi - gy_idx
+            # Place windows on exterior walls above the base/underside and below the roof deck
+            rel_h = yi - b_base
             is_window = (
                 is_wall
                 & is_exterior
@@ -451,15 +508,13 @@ def _build_voxel_volume(
         abs_gx, abs_gz = np.abs(grad_x), np.abs(grad_z)
         slope_mag = np.maximum(abs_gx, abs_gz)
 
-        # Check whether an adjacent in-building roof pixel steps up by +1 block
         pb_top = np.pad(b_top, 1, mode="constant", constant_values=-999)
-        up_n = padded_b[:-2, 1:-1] & (pb_top[:-2, 1:-1] == b_top + 1)  # -Z (North)
-        up_s = padded_b[2:, 1:-1] & (pb_top[2:, 1:-1] == b_top + 1)    # +Z (South)
-        up_w = padded_b[1:-1, :-2] & (pb_top[1:-1, :-2] == b_top + 1)  # -X (West)
-        up_e = padded_b[1:-1, 2:] & (pb_top[1:-1, 2:] == b_top + 1)    # +X (East)
+        up_n = padded_b[:-2, 1:-1] & (pb_top[:-2, 1:-1] == b_top + 1)
+        up_s = padded_b[2:, 1:-1] & (pb_top[2:, 1:-1] == b_top + 1)
+        up_w = padded_b[1:-1, :-2] & (pb_top[1:-1, :-2] == b_top + 1)
+        up_e = padded_b[1:-1, 2:] & (pb_top[1:-1, 2:] == b_top + 1)
         has_step_up = up_n | up_s | up_w | up_e
 
-        # Dominant uphill direction (in Minecraft, stair `facing=<dir>` climbs UP toward `<dir>`)
         x_dom = abs_gx >= abs_gz
         stair_e = b_mask & has_step_up & (slope_mag >= 0.38) & (slope_mag <= 2.2) & x_dom & (grad_x > 0) & up_e
         stair_w = b_mask & has_step_up & (slope_mag >= 0.38) & (slope_mag <= 2.2) & x_dom & (grad_x < 0) & up_w
@@ -467,16 +522,14 @@ def _build_voxel_volume(
         stair_n = b_mask & has_step_up & (slope_mag >= 0.38) & (slope_mag <= 2.2) & ~x_dom & (grad_z < 0) & up_n
         any_stair = stair_e | stair_w | stair_s | stair_n
 
-        # Sub-meter half-slab where roof height has a fractional rise >= 0.45m without a full stair step
         use_slab = b_mask & ~any_stair & (roof_frac >= 0.45)
 
         cap_block = np.zeros((h, w), dtype=np.uint8)
-        is_modern = building_style == 2
-        cap_block[stair_n] = np.where(is_modern, B_ROOF_LIGHT_STAIR_N, B_ROOF_DARK_STAIR_N)[stair_n]
-        cap_block[stair_s] = np.where(is_modern, B_ROOF_LIGHT_STAIR_S, B_ROOF_DARK_STAIR_S)[stair_s]
-        cap_block[stair_e] = np.where(is_modern, B_ROOF_LIGHT_STAIR_E, B_ROOF_DARK_STAIR_E)[stair_e]
-        cap_block[stair_w] = np.where(is_modern, B_ROOF_LIGHT_STAIR_W, B_ROOF_DARK_STAIR_W)[stair_w]
-        cap_block[use_slab] = np.where(is_modern, B_ROOF_LIGHT_SLAB, B_ROOF_DARK_SLAB)[use_slab]
+        cap_block[stair_n] = ROOF_STAIR_N_LUT[r_idx][stair_n]
+        cap_block[stair_s] = ROOF_STAIR_S_LUT[r_idx][stair_s]
+        cap_block[stair_e] = ROOF_STAIR_E_LUT[r_idx][stair_e]
+        cap_block[stair_w] = ROOF_STAIR_W_LUT[r_idx][stair_w]
+        cap_block[use_slab] = ROOF_SLAB_LUT[r_idx][use_slab]
 
         cap_mask = cap_block > 0
         if cap_mask.any():
@@ -487,9 +540,10 @@ def _build_voxel_volume(
                 f"{int(use_slab.sum()):,} sub-meter half-slabs"
             )
 
-        # Carve real building entrances where campus footpaths meet exterior walls
+        # Carve real building entrances where campus footpaths meet grounded exterior walls
         if entrances:
-            n_doors = _place_building_entrances(voxels, gy_idx, b_mask, b_top, entrances)
+            grounded_b = b_mask & (min_h == 0)
+            n_doors = _place_building_entrances(voxels, gy_idx, grounded_b, b_top, entrances)
             print(f"  [Entrances] Carved {n_doors} dark-oak doorways with warm transom lights")
 
     # 5. Place procedural trees on CLASS_TREES using grid-spaced local height maxima
@@ -1157,10 +1211,12 @@ def run_stage3(
     surface_class = data["surface_class"]
     structure_height = data["structure_height"]
     roof_top_y = data["roof_top_y"] if "roof_top_y" in data else None
+    building_min_height = data["building_min_height"] if "building_min_height" in data else None
     crosswalk_mask = data["crosswalk_mask"] if "crosswalk_mask" in data else None
     road_is_ns = data["road_is_ns"] if "road_is_ns" in data else None
     tree_height = data["tree_height"]
     building_style = data["building_style"]
+    roof_style = data["roof_style"] if "roof_style" in data else None
 
     landmarks: list[dict[str, Any]] = []
     landmarks_path = DATA_PROCESSED_DIR / f"{cfg.slug}_landmarks.json"
@@ -1183,6 +1239,8 @@ def run_stage3(
         crosswalk_mask=crosswalk_mask,
         road_is_ns=road_is_ns,
         entrances=entrances,
+        roof_style=roof_style,
+        building_min_height=building_min_height,
     )
 
     world_dir = export_java_world(cfg, voxels, y_origin, ground_y, structure_height, landmarks=landmarks)

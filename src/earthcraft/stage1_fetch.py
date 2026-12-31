@@ -334,6 +334,8 @@ def _query_osm(
     (
       way["building"]({bbox_str});
       relation["building"]({bbox_str});
+      way["building:part"]({bbox_str});
+      relation["building:part"]({bbox_str});
       way["highway"]({bbox_str});
       way["natural"="water"]({bbox_str});
       way["natural"="coastline"]({bbox_str});
@@ -408,10 +410,11 @@ def _extract_multipolygon_from_relation(el: dict[str, Any]) -> list[Polygon]:
 
 
 def fetch_osm(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[str, Path]:
-    """Fetch OpenStreetMap buildings, roads/walkways, water, and landuse polygons."""
+    """Fetch OpenStreetMap buildings, building:parts, roads/walkways, water, and landuse polygons."""
     raw_dir = _ensure_dirs(cfg)
     out_paths = {
         "buildings": raw_dir / "osm_buildings.geojson",
+        "building_parts": raw_dir / "osm_building_parts.geojson",
         "roads": raw_dir / "osm_roads.geojson",
         "water": raw_dir / "osm_water.geojson",
         "landuse": raw_dir / "osm_landuse.geojson",
@@ -425,15 +428,33 @@ def fetch_osm(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[s
     data = _query_osm(cfg, bbox_wgs)
 
     buildings_rows: list[dict[str, Any]] = []
+    parts_rows: list[dict[str, Any]] = []
     roads_rows: list[dict[str, Any]] = []
     water_rows: list[dict[str, Any]] = []
     landuse_rows: list[dict[str, Any]] = []
+
+    def _extract_building_row(el: dict[str, Any], tags: dict[str, Any], poly: Polygon) -> dict[str, Any]:
+        return {
+            "osm_id": el.get("id"),
+            "name": tags.get("name", ""),
+            "building": tags.get("building", tags.get("building:part", "yes")),
+            "levels": tags.get("building:levels", ""),
+            "min_level": tags.get("building:min_level", ""),
+            "height": tags.get("height", ""),
+            "min_height": tags.get("min_height", ""),
+            "material": tags.get("building:material", ""),
+            "colour": tags.get("building:colour", ""),
+            "roof_material": tags.get("roof:material", ""),
+            "roof_colour": tags.get("roof:colour", ""),
+            "roof_shape": tags.get("roof:shape", ""),
+            "geometry": poly,
+        }
 
     for el in data.get("elements", []):
         tags = el.get("tags", {})
         etype = el.get("type")
 
-        if "building" in tags:
+        if "building" in tags or "building:part" in tags:
             polys = []
             if etype == "way" and "geometry" in el:
                 p = _extract_polygon_from_geom(el["geometry"])
@@ -443,17 +464,11 @@ def fetch_osm(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[s
                 polys.extend(_extract_multipolygon_from_relation(el))
 
             for p in polys:
-                buildings_rows.append(
-                    {
-                        "osm_id": el.get("id"),
-                        "name": tags.get("name", ""),
-                        "building": tags.get("building", "yes"),
-                        "levels": tags.get("building:levels", ""),
-                        "height": tags.get("height", ""),
-                        "material": tags.get("building:material", ""),
-                        "geometry": p,
-                    }
-                )
+                row = _extract_building_row(el, tags, p)
+                if "building:part" in tags and "building" not in tags:
+                    parts_rows.append(row)
+                else:
+                    buildings_rows.append(row)
             continue
 
         if "highway" in tags and etype == "way" and "geometry" in el:
@@ -515,13 +530,14 @@ def fetch_osm(cfg: RegionConfig = DEFAULT_CONFIG, force: bool = False) -> dict[s
         gdf.to_file(path, driver="GeoJSON")
 
     _save_gdf(buildings_rows, out_paths["buildings"])
+    _save_gdf(parts_rows, out_paths["building_parts"])
     _save_gdf(roads_rows, out_paths["roads"])
     _save_gdf(water_rows, out_paths["water"])
     _save_gdf(landuse_rows, out_paths["landuse"])
 
     print(
-        f"  [OSM] Saved {len(buildings_rows)} buildings, {len(roads_rows)} roads/paths, "
-        f"{len(water_rows)} water features, {len(landuse_rows)} landuse polygons"
+        f"  [OSM] Saved {len(buildings_rows)} buildings, {len(parts_rows)} building:parts, "
+        f"{len(roads_rows)} roads/paths, {len(water_rows)} water features, {len(landuse_rows)} landuse polygons"
     )
     return out_paths
 

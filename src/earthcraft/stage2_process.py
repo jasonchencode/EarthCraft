@@ -370,20 +370,182 @@ def _parse_building_height_fallback(row: Any) -> float:
     return 10.0
 
 
-def _building_style_code(row: Any, idx: int) -> int:
-    """Assign architectural palette style: 0=limestone (Queen's iconic), 1=brick, 2=modern stone/glass."""
+# Reference sRGB [0..1] colors for nearest-neighbor architectural palette matching
+WALL_PALETTE_RGB = np.array(
+    [
+        [0.87, 0.84, 0.67],  # 0: Limestone / smooth_sandstone
+        [0.59, 0.38, 0.33],  # 1: Historic red brick / bricks
+        [0.49, 0.49, 0.45],  # 2: Modern concrete / light_gray_concrete
+        [0.60, 0.37, 0.26],  # 3: Warm brownstone / terracotta
+        [0.48, 0.47, 0.48],  # 4: Ashlar stone / stone_bricks
+        [0.81, 0.84, 0.84],  # 5: Pale modern / white_concrete
+    ],
+    dtype=np.float32,
+)
+
+ROOF_PALETTE_RGB = np.array(
+    [
+        [0.21, 0.21, 0.23],  # 0: Dark slate / deepslate_tiles
+        [0.52, 0.53, 0.52],  # 1: Light concrete / polished_andesite
+        [0.59, 0.38, 0.33],  # 2: Red tile / bricks
+        [0.32, 0.64, 0.52],  # 3: Oxidized copper / oxidized_copper
+    ],
+    dtype=np.float32,
+)
+
+STYLE_UNSET = 255
+
+
+def _parse_css_rgb(color_str: Any) -> np.ndarray | None:
+    """Parse an OSM colour string (CSS name or #hex) into float32 [r, g, b] in [0, 1]."""
+    raw = str(color_str or "").strip().lower().replace("_", "").replace(" ", "")
+    if not raw:
+        return None
+    raw = raw.replace("grey", "gray")
+    try:
+        return np.array(mcolors.to_rgb(raw), dtype=np.float32)
+    except ValueError:
+        return None
+
+
+def _nearest_palette_index(rgb: np.ndarray, palette_rgb: np.ndarray) -> int:
+    """Return index of closest palette block by Euclidean RGB distance."""
+    dists = np.sum((palette_rgb - rgb[None, :]) ** 2, axis=1)
+    return int(np.argmin(dists))
+
+
+def _parse_min_height_m(row: Any) -> float:
+    """Parse OSM min_height or building:min_level into meters above ground (0.0 if grounded)."""
+    raw_mh = str(row.get("min_height", "") or "").strip().lower().replace("m", "").strip()
+    try:
+        mh = float(raw_mh)
+        if 0.5 <= mh <= 50.0:
+            return mh
+    except ValueError:
+        pass
+    raw_ml = str(row.get("min_level", "") or "").strip()
+    try:
+        ml = float(raw_ml)
+        if 0.5 <= ml <= 15.0:
+            return ml * 3.8
+    except ValueError:
+        pass
+    return 0.0
+
+
+def _explicit_wall_style(row: Any) -> int:
+    """Resolve wall palette ID from explicit OSM colour/material tags, or STYLE_UNSET."""
+    rgb = _parse_css_rgb(row.get("colour", ""))
+    if rgb is not None:
+        return _nearest_palette_index(rgb, WALL_PALETTE_RGB)
     mat = str(row.get("material", "") or "").lower()
-    name = str(row.get("name", "") or "").lower()
     if "brick" in mat:
         return 1
-    if "limestone" in mat or "stone" in mat or any(
-        k in name for k in ("grant", "ontario", "summerhill", "douglas", "kingston", "miller", "stauffer")
-    ):
+    if "limestone" in mat or "sandstone" in mat:
         return 0
-    if "glass" in mat or "concrete" in mat or "metal" in mat:
+    if "terracotta" in mat or "wood" in mat or "timber" in mat or "brownstone" in mat:
+        return 3
+    if "concrete" in mat or "glass" in mat or "metal" in mat or "steel" in mat:
         return 2
-    # Queen's campus skews strongly limestone & historic brick
-    return [0, 0, 1, 2][idx % 4]
+    if "stone" in mat or "granite" in mat:
+        return 4
+    if "plaster" in mat or "stucco" in mat or "marble" in mat:
+        return 5
+    return STYLE_UNSET
+
+
+def _explicit_roof_style(row: Any) -> int:
+    """Resolve roof palette ID from explicit OSM roof_colour/roof_material tags, or STYLE_UNSET."""
+    rgb = _parse_css_rgb(row.get("roof_colour", ""))
+    if rgb is not None:
+        return _nearest_palette_index(rgb, ROOF_PALETTE_RGB)
+    mat = str(row.get("roof_material", "") or "").lower()
+    if "copper" in mat:
+        return 3
+    if "tile" in mat or "clay" in mat or "brick" in mat or "terracotta" in mat:
+        return 2
+    if "concrete" in mat or "gravel" in mat or "metal" in mat or "zinc" in mat:
+        return 1
+    if "slate" in mat or "tar" in mat or "bitumen" in mat or "shingle" in mat or "asphalt" in mat:
+        return 0
+    return STYLE_UNSET
+
+
+def _infer_styles_from_sentinel2(
+    building_id_grid: np.ndarray,
+    building_style: np.ndarray,
+    roof_style: np.ndarray,
+    red: np.ndarray,
+    green: np.ndarray,
+    blue: np.ndarray,
+    ndvi: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Fill unset building wall & roof palettes from real Sentinel-2 RGB reflectance per building.
+
+    Replaces arbitrary ID hashing with spectral reflectance analysis: for each building
+    without explicit OSM colour/material tags, samples its median Sentinel-2 RGB,
+    normalizes across the scene's built-up reflectance range, and maps to the closest
+    architectural wall and roof palette.
+    """
+    b_mask = building_id_grid > 0
+    if not b_mask.any():
+        return building_style, roof_style, 0
+
+    lo = float(np.percentile(np.concatenate([red[b_mask], green[b_mask], blue[b_mask]]), 5))
+    hi = float(np.percentile(np.concatenate([red[b_mask], green[b_mask], blue[b_mask]]), 95))
+    span = max(hi - lo, 1e-6)
+    r_n = np.clip((red - lo) / span, 0.0, 1.0)
+    g_n = np.clip((green - lo) / span, 0.0, 1.0)
+    b_n = np.clip((blue - lo) / span, 0.0, 1.0)
+
+    out_wall = building_style.copy()
+    out_roof = roof_style.copy()
+    inferred_count = 0
+
+    for bid in np.unique(building_id_grid[b_mask]):
+        px = building_id_grid == bid
+        need_wall = (out_wall[px] == STYLE_UNSET).any()
+        need_roof = (out_roof[px] == STYLE_UNSET).any()
+        if not need_wall and not need_roof:
+            continue
+
+        mr = float(np.median(r_n[px]))
+        mg = float(np.median(g_n[px]))
+        mb = float(np.median(b_n[px]))
+        mndvi = float(np.median(ndvi[px]))
+        rgb_vec = np.array([mr, mg, mb], dtype=np.float32)
+        brightness = (mr + mg + mb) / 3.0
+        warmth = mr - mb
+
+        if need_wall:
+            if warmth > 0.12 and mr > mg + 0.03:
+                w_style = 1 if brightness < 0.55 else 3  # red brick vs warm terracotta
+            elif brightness > 0.76 and abs(warmth) < 0.09:
+                w_style = 5  # crisp pale/white modern facade
+            elif brightness >= 0.42 and warmth >= 0.0:
+                w_style = 0  # warm pale limestone / sandstone
+            elif brightness < 0.34:
+                w_style = 4  # dark ashlar stone
+            else:
+                w_style = 2  # modern gray concrete
+            out_wall[px & (out_wall == STYLE_UNSET)] = w_style
+
+        if need_roof:
+            if mg > mr + 0.04 and mg > mb + 0.04 and mndvi < 0.25:
+                r_style = 3  # weathered copper patina
+            elif warmth > 0.14 and mr > mg + 0.04:
+                r_style = 2  # red clay / brick tile
+            elif brightness >= 0.56:
+                r_style = 1  # light concrete / gravel flat roof
+            else:
+                r_style = _nearest_palette_index(rgb_vec, ROOF_PALETTE_RGB[:2])
+            out_roof[px & (out_roof == STYLE_UNSET)] = r_style
+
+        inferred_count += 1
+
+    out_wall[out_wall == STYLE_UNSET] = 0
+    out_roof[out_roof == STYLE_UNSET] = 0
+    return out_wall, out_roof, inferred_count
 
 
 def _hillshade(elev: np.ndarray, azimuth_deg: float = 315.0, altitude_deg: float = 45.0) -> np.ndarray:
@@ -538,15 +700,20 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     ndsm = np.clip(dsm - dtm, 0.0, 80.0)
 
     # 3. Rasterize OSM vector layers onto the exact same master grid
-    print("  [Vectors] Rasterizing OpenStreetMap buildings, roads, walkways, water, and fields...")
+    print("  [Vectors] Rasterizing OpenStreetMap buildings, building:parts, roads, walkways, water, and fields...")
     buildings_gdf = _load_osm_layer(raw_dir, "osm_buildings.geojson", cfg.utm_crs)
+    parts_gdf = _load_osm_layer(raw_dir, "osm_building_parts.geojson", cfg.utm_crs)
     roads_gdf = _load_osm_layer(raw_dir, "osm_roads.geojson", cfg.utm_crs)
     water_gdf = _load_osm_layer(raw_dir, "osm_water.geojson", cfg.utm_crs)
     landuse_gdf = _load_osm_layer(raw_dir, "osm_landuse.geojson", cfg.utm_crs)
 
     building_id_grid = np.zeros(grid_shape, dtype=np.int32)
-    building_style = np.zeros(grid_shape, dtype=np.uint8)
+    building_style = np.full(grid_shape, STYLE_UNSET, dtype=np.uint8)
+    roof_style = np.full(grid_shape, STYLE_UNSET, dtype=np.uint8)
     building_fallback_h = np.zeros(grid_shape, dtype=np.float32)
+    building_min_h_m = np.zeros(grid_shape, dtype=np.float32)
+    grounded_bldg_mask = np.zeros(grid_shape, dtype=bool)
+    osm_tagged_count = 0
 
     if not buildings_gdf.empty:
         b_shapes = [(geom, idx + 1) for idx, geom in enumerate(buildings_gdf.geometry) if geom is not None]
@@ -554,23 +721,81 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
             building_id_grid = rasterize(
                 b_shapes, out_shape=grid_shape, transform=master_transform, fill=0, dtype=np.int32
             )
-            style_shapes = [
-                (row.geometry, _building_style_code(row, idx))
-                for idx, row in buildings_gdf.iterrows()
-                if row.geometry is not None
-            ]
-            building_style = rasterize(
-                style_shapes, out_shape=grid_shape, transform=master_transform, fill=0, dtype=np.uint8
-            )
-            h_shapes = [
-                (row.geometry, _parse_building_height_fallback(row))
-                for _, row in buildings_gdf.iterrows()
-                if row.geometry is not None
-            ]
+            w_shapes, r_shapes, h_shapes, mh_shapes = [], [], [], []
+            for _, row in buildings_gdf.iterrows():
+                if row.geometry is None:
+                    continue
+                ws = _explicit_wall_style(row)
+                rs = _explicit_roof_style(row)
+                if ws != STYLE_UNSET:
+                    w_shapes.append((row.geometry, ws))
+                    osm_tagged_count += 1
+                if rs != STYLE_UNSET:
+                    r_shapes.append((row.geometry, rs))
+                h_shapes.append((row.geometry, _parse_building_height_fallback(row)))
+                mh_shapes.append((row.geometry, _parse_min_height_m(row)))
+            if w_shapes:
+                building_style = rasterize(
+                    w_shapes, out_shape=grid_shape, transform=master_transform, fill=STYLE_UNSET, dtype=np.uint8
+                )
+            if r_shapes:
+                roof_style = rasterize(
+                    r_shapes, out_shape=grid_shape, transform=master_transform, fill=STYLE_UNSET, dtype=np.uint8
+                )
             building_fallback_h = rasterize(
                 h_shapes, out_shape=grid_shape, transform=master_transform, fill=0.0, dtype=np.float32
             )
+            building_min_h_m = rasterize(
+                mh_shapes, out_shape=grid_shape, transform=master_transform, fill=0.0, dtype=np.float32
+            )
+            grounded_bldg_mask = (building_id_grid > 0) & (building_min_h_m < 0.5)
+
+    # Layer OSM `building:part` polygons (towers, wings, raised skybridges with min_height > 0)
+    parts_count = 0
+    if not parts_gdf.empty:
+        base_id_offset = int(building_id_grid.max()) + 1
+        for p_idx, row in parts_gdf.iterrows():
+            geom = row.geometry
+            if geom is None or geom.is_empty:
+                continue
+            part_mask = (
+                rasterize([(geom, 1)], out_shape=grid_shape, transform=master_transform, fill=0, dtype=np.uint8) > 0
+            )
+            if not part_mask.any():
+                continue
+            parts_count += 1
+            building_id_grid[part_mask] = base_id_offset + int(p_idx)
+            ws = _explicit_wall_style(row)
+            rs = _explicit_roof_style(row)
+            if ws != STYLE_UNSET:
+                building_style[part_mask] = ws
+                osm_tagged_count += 1
+            if rs != STYLE_UNSET:
+                roof_style[part_mask] = rs
+            part_h = _parse_building_height_fallback(row)
+            building_fallback_h[part_mask] = np.maximum(building_fallback_h[part_mask], part_h)
+            part_mh = _parse_min_height_m(row)
+            if part_mh >= 0.5:
+                # Only suspend pixels that are NOT already sitting on a grounded base building!
+                suspended = part_mask & ~grounded_bldg_mask
+                building_min_h_m[suspended] = part_mh
+            else:
+                grounded_bldg_mask[part_mask] = True
+                building_min_h_m[part_mask] = 0.0
+
     buildings_mask = building_id_grid > 0
+    skybridge_mask = buildings_mask & (building_min_h_m >= 0.5)
+    grounded_buildings = buildings_mask & ~skybridge_mask
+
+    # Resolve unset building wall & roof styles via real Sentinel-2 RGB reflectance (no ID hashing!)
+    building_style, roof_style, s2_inferred_count = _infer_styles_from_sentinel2(
+        building_id_grid, building_style, roof_style, red, green, blue, ndvi
+    )
+    print(
+        f"  [Architecture] Styled buildings via {osm_tagged_count} OSM tags + "
+        f"{s2_inferred_count} Sentinel-2 RGB matches ({parts_count} building:parts, "
+        f"{int(skybridge_mask.sum())} elevated/overhang pixels)"
+    )
 
     # Roads & walkways buffered by type
     road_geoms = []
@@ -690,7 +915,7 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     surface_class[tree_mask] = CLASS_TREES
     # Detect street-level crosswalk intersections before roads_mask overwrites walkways_mask
     crosswalk_mask, road_is_ns = _detect_crosswalks_and_orientation(
-        roads_mask, walkways_mask, buildings_mask, water_mask
+        roads_mask, walkways_mask, grounded_buildings, water_mask
     )
 
     # Explicit campus features layered by priority
@@ -699,7 +924,8 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     surface_class[sports_mask] = CLASS_SPORTS_FIELD
     surface_class[walkways_mask] = CLASS_WALKWAY
     surface_class[roads_mask] = CLASS_ROAD
-    surface_class[buildings_mask] = CLASS_BUILDING
+    # Grounded buildings take ground surface; skybridges/overhangs preserve road/walkway underneath!
+    surface_class[grounded_buildings] = CLASS_BUILDING
     surface_class[water_mask] = CLASS_WATER
 
     # 5. Grade roads/walkways smoothly & normalize elevations to Minecraft block coordinates
@@ -750,6 +976,24 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
         np.maximum(roof_top_y, ground_y.astype(np.float32) + 3.0),
         0.0,
     ).astype(np.float32)
+    # Minimum building extrusion elevation (0 for grounded buildings; >0 for skybridges & overhangs)
+    building_min_height = np.where(
+        buildings_mask,
+        np.round(np.clip(building_min_h_m * cfg.vertical_exaggeration, 0.0, 40.0)),
+        0,
+    ).astype(np.int16)
+    # Ensure elevated parts still have at least 3 blocks of vertical thickness above their min_height
+    roof_top_y = np.where(
+        skybridge_mask,
+        np.maximum(roof_top_y, ground_y.astype(np.float32) + building_min_height.astype(np.float32) + 3.0),
+        roof_top_y,
+    ).astype(np.float32)
+    structure_height = np.where(
+        skybridge_mask,
+        np.maximum(structure_height, building_min_height + 3),
+        structure_height,
+    ).astype(np.int16)
+
     # Also store tree height (in blocks) on CLASS_TREES pixels
     est_tree_m = ndsm if has_lidar_dsm else np.where(surface_class == CLASS_TREES, 6.0 + 6.0 * np.clip(ndvi - 0.5, 0.0, 0.4), 0.0)
     tree_height = np.where(
@@ -763,8 +1007,8 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
     icon_path = DATA_PROCESSED_DIR / f"{cfg.slug}_icon.png"
     _save_world_icon(mc_shaded, icon_path)
 
-    # Detect real building entrances where campus walkways meet exterior walls
-    entrances = _detect_building_entrances(buildings_mask, walkways_mask, structure_height)
+    # Detect real building entrances where campus walkways meet grounded exterior walls
+    entrances = _detect_building_entrances(grounded_buildings, walkways_mask, structure_height)
     entrances_path = DATA_PROCESSED_DIR / f"{cfg.slug}_entrances.json"
     entrances_path.write_text(json.dumps(entrances, indent=2))
     print(
@@ -786,8 +1030,10 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
         surface_class=surface_class,
         structure_height=structure_height,
         roof_top_y=roof_top_y,
+        building_min_height=building_min_height,
         tree_height=tree_height,
         building_style=building_style,
+        roof_style=roof_style,
         building_id=building_id_grid,
         crosswalk_mask=crosswalk_mask,
         road_is_ns=road_is_ns,
@@ -813,6 +1059,8 @@ def run_stage2(cfg: RegionConfig = DEFAULT_CONFIG) -> dict[str, Any]:
         "ground_y_range": [int(ground_y.min()), int(ground_y.max())],
         "max_building_height_blocks": int(structure_height.max()),
         "osm_building_count": int(len(buildings_gdf)),
+        "osm_building_part_count": parts_count,
+        "elevated_overhang_pixels": int(skybridge_mask.sum()),
         "road_steps_before_grading": steps_before,
         "road_steps_after_grading": steps_after,
         "road_grading_mean_drift_m": round(road_drift_m, 3),
